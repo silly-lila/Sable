@@ -5884,6 +5884,14 @@ private:
         if (let.type) {
             auto resolved = canonicalize_type(*let.type);
             if (!resolved) return false;
+            if (resolved->is_void()) {
+                error("cannot declare a variable with type 'void'");
+                return false;
+            }
+            if (auto* arr = std::get_if<ArrayType>(&resolved->kind); arr && arr->size && *arr->size > 16777216ULL) {
+                error("fixed-size array exceeds maximum supported element count");
+                return false;
+            }
             type = std::move(*resolved);
             return true;
         }
@@ -8261,6 +8269,10 @@ private:
             !analyze_general_self_update_expr(expr, update)) {
             return false;
         }
+        if (update.sym->type.is_float() || update.sym->type.size_bytes() < 8) {
+            return false;
+        }
+        BinaryOpTypeGuard type_guard(this, update.sym->type.clone());
 
         if (auto bound = lookup_bound_reg(update.sym)) {
             if ((update.op == ast::BinaryExpr::Op::Add || update.op == ast::BinaryExpr::Op::Sub) &&
@@ -8348,9 +8360,18 @@ private:
         if (!analyze_field_self_update_expr(expr, update)) {
             return false;
         }
+        if (auto* bin = std::get_if<ast::BinaryExpr>(&expr.kind); bin && bin->lhs->is<ast::FieldExpr>()) {
+            if (auto sn = get_struct_name(update.base_sym->type)) {
+                if (auto ftype = lookup_struct_field_type(*sn, bin->lhs->as<ast::FieldExpr>().field)) {
+                    if (ftype->is_float() || ftype->size_bytes() < 8) {
+                        return false;
+                    }
+                }
+            }
+        }
 
         if (update.has_rhs_imm &&
-            update.rhs_imm >= (std::numeric_limits<std::int32_t>::min)() &&
+            update.rhs_imm > (std::numeric_limits<std::int32_t>::min)() &&
             update.rhs_imm <= (std::numeric_limits<std::int32_t>::max)()) {
             auto delta = update.op == ast::BinaryExpr::Op::Add ? update.rhs_imm : -update.rhs_imm;
             auto delta32 = static_cast<std::int32_t>(delta);
@@ -11338,7 +11359,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             else emit_.test(*cond_reg, *cond_reg);
         } else {
             if (!generate_expr(condition)) return false;
-            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            if (cond_is_float) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         }
         jump_patch = emit_.jcc_rel32(x64::Emitter::CC_E);
         return true;
@@ -14219,11 +14241,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 }
                 break;
             }
-            case Op::Not:
-                emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            case Op::Not: {
+                auto op_type = infer_expr_type(*un.operand);
+                if (op_type && op_type->is_float()) {
+                    emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+                } else {
+                    emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+                }
                 emit_.setcc(x64::Emitter::CC_E, x64::Reg::RAX);  // Set if zero
                 emit_.movzx_byte(x64::Reg::RAX, x64::Reg::RAX);
                 break;
+            }
             case Op::BitNot:
                 emit_.not_(x64::Reg::RAX);
                 break;
@@ -14238,6 +14266,10 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         error(std::format("cannot dereference a value of type '{}'; a pointer is required",
                                           type_display_name(t)));
                         return false;
+                    }
+                    if (auto* ptr = std::get_if<PointerType>(&t.kind); ptr && ptr->pointee) {
+                        if (!emit_load_typed_from_address_in_rax(*ptr->pointee)) return false;
+                        break;
                     }
                 }
                 emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, 0);
@@ -14276,19 +14308,22 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         error_undefined_name("variable", ident.name, collect_value_name_candidates());
                         return false;
                     }
+                    if (!sym->is_mut) {
+                        error(describe_rebinding_target("variable", ident.name));
+                        return false;
+                    }
                     auto bound = lookup_bound_reg(sym);
                     if (bound) {
                         emit_.mov(x64::Reg::RAX, *bound);
                     } else {
                         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
                     }
-                    if (un.op == Op::PreInc) {
-                        emit_.add_smart(x64::Reg::RAX, 1);
+                    if (sym->type.is_float()) {
+                        emit_.mov_imm64(x64::Reg::R11, 0x3FF0000000000000ULL); // 1.0
+                        emit_sse_scalar_double_op(x64::Reg::RAX, x64::Reg::R11, un.op == Op::PreInc ? 0x58 : 0x5C);
                     } else {
-                        emit_.add_smart(x64::Reg::RAX, -1);
-                    }
-                    if (!emit_coerce_rax_to_type(sym->type)) {
-                        return false;
+                        emit_.add_smart(x64::Reg::RAX, un.op == Op::PreInc ? 1 : -1);
+                        emit_truncate_or_extend_rax(sym->type);
                     }
                     if (bound) {
                         emit_.mov(*bound, x64::Reg::RAX);
@@ -14313,6 +14348,10 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         error_undefined_name("variable", ident.name, collect_value_name_candidates());
                         return false;
                     }
+                    if (!sym->is_mut) {
+                        error(describe_rebinding_target("variable", ident.name));
+                        return false;
+                    }
                     auto bound = lookup_bound_reg(sym);
                     // Load current value (this is what we return)
                     if (bound) {
@@ -14326,13 +14365,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     // Save to temp register
                     emit_.mov(tmp_reg, x64::Reg::RAX);
                     // Increment/decrement
-                    if (un.op == Op::PostInc) {
-                        emit_.add_smart(tmp_reg, 1);
+                    if (sym->type.is_float()) {
+                        x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX, tmp_reg}).value_or(x64::Reg::R10);
+                        emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL); // 1.0
+                        emit_sse_scalar_double_op(tmp_reg, one_reg, un.op == Op::PostInc ? 0x58 : 0x5C);
                     } else {
-                        emit_.add_smart(tmp_reg, -1);
-                    }
-                    if (!emit_coerce_reg_to_type(tmp_reg, sym->type)) {
-                        return false;
+                        emit_.add_smart(tmp_reg, un.op == Op::PostInc ? 1 : -1);
+                        if (!emit_coerce_reg_to_type(tmp_reg, sym->type)) {
+                            return false;
+                        }
                     }
                     // Store incremented value
                     if (bound) {
@@ -18241,10 +18282,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 case Op::Neg:
                     emit_.neg(dst);
                     return true;
-                case Op::Not:
-                    emit_.test(dst, dst);
+                case Op::Not: {
+                    auto op_type = infer_expr_type(*un->operand);
+                    if (op_type && op_type->is_float()) emit_.add(dst, dst);
+                    else emit_.test(dst, dst);
                     emit_bool_result(x64::Emitter::CC_E, dst);
                     return true;
+                }
                 case Op::BitNot:
                     emit_.not_(dst);
                     return true;
@@ -18254,6 +18298,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
 
         if (auto* bin = std::get_if<ast::BinaryExpr>(&expr.kind)) {
+            BinaryOpTypeGuard type_guard(this, pick_binary_operand_type(*bin->lhs, *bin->rhs));
             std::int64_t rhs_imm = 0;
             if (!try_get_i64_immediate(*bin->rhs, rhs_imm) || !supports_binary_rhs_imm(bin->op, rhs_imm)) {
                 return false;
