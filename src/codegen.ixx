@@ -11234,14 +11234,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x08);
         // free the scratch slot BEFORE ucomisd so the add doesn't trash EFLAGS
         emit_.add_smart(x64::Reg::RSP, 16);
-        // ucomisd xmm0, xmm1     66 0F 2E C1
+        // swap operands for < and <= so NaN (CF=1,ZF=1,PF=1) yields false under CC_A/CC_AE
+        bool swap_ops = (op == Op::Lt || op == Op::Le);
         emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x2E); emit_.buffer().emit8(0xC1);
+        emit_.buffer().emit8(0x2E); emit_.buffer().emit8(swap_ops ? 0xC8 : 0xC1);
 
         switch (op) {
-            case Op::Lt: emit_bool_result(x64::Emitter::CC_B, dst); return;
+            case Op::Lt: emit_bool_result(x64::Emitter::CC_A, dst); return;
             case Op::Gt: emit_bool_result(x64::Emitter::CC_A, dst); return;
-            case Op::Le: emit_bool_result(x64::Emitter::CC_BE, dst); return;
+            case Op::Le: emit_bool_result(x64::Emitter::CC_AE, dst); return;
             case Op::Ge: emit_bool_result(x64::Emitter::CC_AE, dst); return;
             case Op::Eq:
                 // result = (ZF=1 AND PF=0). NaN compares set PF.
@@ -12026,9 +12027,25 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (!generate_pure_expr_into(*un->operand, dst)) return false;
             using Op = ast::UnaryExpr::Op;
             switch (un->op) {
-                case Op::Neg:
-                    emit_.neg(dst);
+                case Op::Neg: {
+                    auto op_type = infer_expr_type(*un->operand);
+                    if (op_type && op_type->is_float()) {
+                        auto reg_idx = static_cast<std::uint8_t>(dst);
+                        auto* prim = std::get_if<PrimitiveType>(&op_type->kind); bool is_f32 = prim && *prim == PrimitiveType::F32;
+                        if (!is_f32) {
+                            emit_.buffer().emit8(static_cast<std::uint8_t>(0x48 | (reg_idx >= 8 ? 1 : 0)));
+                        } else if (reg_idx >= 8) {
+                            emit_.buffer().emit8(0x41);
+                        }
+                        emit_.buffer().emit8(0x0F);
+                        emit_.buffer().emit8(0xBA);
+                        emit_.buffer().emit8(static_cast<std::uint8_t>(0xF8 | (reg_idx & 7)));
+                        emit_.buffer().emit8(is_f32 ? 31 : 63);
+                    } else {
+                        emit_.neg(dst);
+                    }
                     return true;
+                }
                 case Op::Not:
                     emit_.test(dst, dst);
                     emit_bool_result(x64::Emitter::CC_E, dst);
@@ -13962,9 +13979,20 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
 
         switch (un.op) {
-            case Op::Neg:
-                emit_.neg(x64::Reg::RAX);
+            case Op::Neg: {
+                auto op_type = infer_expr_type(*un.operand);
+                if (op_type && op_type->is_float()) {
+                    auto* prim = std::get_if<PrimitiveType>(&op_type->kind); bool is_f32 = prim && *prim == PrimitiveType::F32;
+                    if (!is_f32) emit_.buffer().emit8(0x48);
+                    emit_.buffer().emit8(0x0F);
+                    emit_.buffer().emit8(0xBA);
+                    emit_.buffer().emit8(0xF8); // btc rax/eax, imm8
+                    emit_.buffer().emit8(is_f32 ? 31 : 63);
+                } else {
+                    emit_.neg(x64::Reg::RAX);
+                }
                 break;
+            }
             case Op::Not:
                 emit_.test(x64::Reg::RAX, x64::Reg::RAX);
                 emit_.setcc(x64::Emitter::CC_E, x64::Reg::RAX);  // Set if zero
@@ -19359,6 +19387,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // slot_k->arg1 = (k + 1 == active) ? end : arg0 + chunk
         emit_.mov_load(x64::Reg::R9, x64::Reg::RBP, layout.idx_off);
         emit_.inc(x64::Reg::R9);
+        emit_.mov_load(x64::Reg::RCX, x64::Reg::RBP, layout.ncores_off);
         emit_.cmp(x64::Reg::R9, x64::Reg::RCX);
         std::size_t not_last_w = emit_.jcc_rel32(x64::Emitter::CC_NE);
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, layout.end_off);

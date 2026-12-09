@@ -349,10 +349,10 @@ private:
                 tok.text = "invalid binary literal";
             }
         } else {
-            std::int64_t ival = 0;
-            auto parsed = std::from_chars(text.data(), text.data() + text.size(), ival);
+            std::uint64_t uval = 0;
+            auto parsed = std::from_chars(text.data(), text.data() + text.size(), uval);
             if (consumed_all(text.data(), text.data() + text.size(), parsed)) {
-                tok.value = ival;
+                tok.value = static_cast<std::int64_t>(uval);
             } else {
                 tok.kind = TokenKind::Error;
                 tok.text = "invalid integer literal";
