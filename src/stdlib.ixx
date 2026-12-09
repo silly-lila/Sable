@@ -5,7 +5,7 @@ export module sable.stdlib;
 import std;
 
 export namespace sable {
-export inline const std::unordered_map<std::string, std::string>& embedded_stdlib_sources() {
+inline const std::unordered_map<std::string, std::string>& embedded_stdlib_sources() {
     static const std::unordered_map<std::string, std::string> sources = {
         {"algo", R"SBALGO(import mem
 

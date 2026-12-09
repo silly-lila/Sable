@@ -2,13 +2,37 @@
 
 module;
 
+#ifndef SABLE_BACKEND_WINDOWS
+#define SABLE_BACKEND_WINDOWS 1
+#endif
+#ifndef SABLE_BACKEND_LINUX
+#define SABLE_BACKEND_LINUX 1
+#endif
+#ifndef SABLE_BACKEND_UEFI
+#define SABLE_BACKEND_UEFI 1
+#endif
+#if !SABLE_BACKEND_WINDOWS && !SABLE_BACKEND_LINUX && !SABLE_BACKEND_UEFI
+#error "At least one Sable backend (SABLE_BACKEND_WINDOWS, SABLE_BACKEND_LINUX, SABLE_BACKEND_UEFI) must be enabled"
+#endif
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 export module main;
 
 import sable;
+#if SABLE_BACKEND_WINDOWS
 import sable.pe;
+#endif
+#if SABLE_BACKEND_LINUX
+import sable.elf;
+#endif
+#if SABLE_BACKEND_UEFI
+import sable.uefi;
+#endif
 import sable.project;
 import std;
 
@@ -26,9 +50,14 @@ Usage:
   sable inspect <file.sb> [--line N] [--json]
 
 Output:
-  default       standalone .exe
-  --dll         native Windows DLL
-  --run, -r     build a temporary exe and run it
+  default       native host executable (.exe on Windows, ELF64 on Linux)
+  --exe         standalone Windows PE64 .exe
+  --dll         native Windows PE64 .dll
+  --elf         standalone Linux x86-64 ELF64 binary (alias: --linux)
+  --uefi        bootable UEFI x86-64 .efi application (no OS)
+  --bios        bootable legacy BIOS x86-64 raw disk image (.bin, no OS)
+  --headless    disable interactive console/ANSI setup (CI / bare-metal)
+  --run, -r     build a temporary native executable and run it
   --timings     print compile/build timing breakdown
   --quiet, -q   suppress normal compile output
   --fast        skip project discovery for single-file compiles
@@ -181,7 +210,124 @@ static void push_unique_path(std::vector<std::string>& paths, const std::filesys
 [[nodiscard]] static sable::OutputKind project_mode_to_output_kind(std::string_view mode) {
     if (mode == "dll") return sable::OutputKind::Dll;
     if (mode == "exe") return sable::OutputKind::Exe;
+    if (mode == "elf" || mode == "linux") return sable::OutputKind::Elf;
+    if (mode == "uefi" || mode == "efi") return sable::OutputKind::Uefi;
+    if (mode == "bios") return sable::OutputKind::Bios;
     return sable::OutputKind::Raw;
+}
+
+struct GeneratedImage {
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::string> warnings;
+    std::string kind_label;
+    std::string entry_desc;
+    std::string timing_label;
+    std::string warn_prefix;
+    std::string error;
+    bool executable_posix = false;
+};
+
+static GeneratedImage generate_native_image(
+    sable::OutputKind output_kind,
+    const sable::Compiler::Result& result,
+    std::size_t main_offset,
+    const std::string& debug_source,
+    bool include_line_map,
+    sable::ast::HealingMode healing_mode,
+    bool validate)
+{
+    GeneratedImage img;
+    auto line_map = include_line_map ? result.line_map : std::vector<sable::LineMapEntry>{};
+
+    if (sable::output_is_pe(output_kind)) {
+#if SABLE_BACKEND_WINDOWS
+        sable::pe::PeImageGenerator pe_gen;
+        img.bytes = pe_gen.generate({
+            .code = result.code,
+            .main_offset = main_offset,
+            .alloc_console = sable::output_is_dll(output_kind),
+            .iat_fixups = result.iat_fixups,
+            .debug_source = debug_source,
+            .line_map = line_map,
+            .healing_mode = healing_mode,
+            .output_kind = output_kind,
+            .writable_text = result.needs_writable_text,
+        });
+        if (validate) {
+            img.warnings = sable::pe::PeImageGenerator::validate_pe(img.bytes);
+        }
+        img.kind_label = sable::output_is_dll(output_kind) ? "DLL" : "EXE";
+        img.entry_desc = sable::output_is_dll(output_kind) ? "DllMain -> calls main()" : "exe startup -> calls main()";
+        img.timing_label = "driver.pe_generate";
+        img.warn_prefix = "PE warning:";
+#else
+        img.error = "Windows PE backend is disabled in this compiler build (SABLE_BACKEND_WINDOWS=0)";
+#endif
+    } else if (sable::output_is_elf(output_kind)) {
+#if SABLE_BACKEND_LINUX
+        sable::elf::ElfImageGenerator elf_gen;
+        img.bytes = elf_gen.generate({
+            .code = result.code,
+            .main_offset = main_offset,
+            .iat_fixups = result.iat_fixups,
+            .debug_source = debug_source,
+            .line_map = line_map,
+            .healing_mode = healing_mode,
+            .writable_text = result.needs_writable_text,
+        });
+        if (validate) {
+            img.warnings = sable::elf::ElfImageGenerator::validate_elf(img.bytes);
+        }
+        img.kind_label = "ELF";
+        img.entry_desc = "_start -> calls main()";
+        img.timing_label = "driver.elf_generate";
+        img.warn_prefix = "ELF warning:";
+        img.executable_posix = true;
+#else
+        img.error = "Linux ELF backend is disabled in this compiler build (SABLE_BACKEND_LINUX=0)";
+#endif
+    } else if (sable::output_is_uefi(output_kind)) {
+#if SABLE_BACKEND_UEFI
+        sable::uefi::UefiImageGenerator uefi_gen;
+        img.bytes = uefi_gen.generate({
+            .code = result.code,
+            .main_offset = main_offset,
+            .iat_fixups = result.iat_fixups,
+            .writable_text = result.needs_writable_text,
+        });
+        if (validate) {
+            img.warnings = sable::uefi::UefiImageGenerator::validate_uefi(img.bytes);
+        }
+        img.kind_label = "UEFI";
+        img.entry_desc = "EfiMain -> calls main()";
+        img.timing_label = "driver.uefi_generate";
+        img.warn_prefix = "UEFI warning:";
+#else
+        img.error = "UEFI/BIOS backend is disabled in this compiler build (SABLE_BACKEND_UEFI=0)";
+#endif
+    } else if (sable::output_is_bios(output_kind)) {
+#if SABLE_BACKEND_UEFI
+        sable::uefi::BiosImageGenerator bios_gen;
+        img.bytes = bios_gen.generate({
+            .code = result.code,
+            .main_offset = main_offset,
+            .iat_fixups = result.iat_fixups,
+            .writable_text = result.needs_writable_text,
+        });
+        if (validate) {
+            img.warnings = sable::uefi::BiosImageGenerator::validate_bios(img.bytes);
+        }
+        img.kind_label = "BIOS";
+        img.entry_desc = "MBR 0x7C00 -> 64-bit long mode -> calls main()";
+        img.timing_label = "driver.bios_generate";
+        img.warn_prefix = "BIOS warning:";
+#else
+        img.error = "UEFI/BIOS backend is disabled in this compiler build (SABLE_BACKEND_UEFI=0)";
+#endif
+    } else {
+        img.error = std::format("unsupported native output kind '{}'", sable::output_kind_name(output_kind));
+    }
+    return img;
 }
 
 static void print_timing_block(std::string_view title, const std::vector<sable::TimingEntry>& timings) {
@@ -353,7 +499,7 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
         .filename = filename,
         .project_root = source_root,
         .import_search_paths = import_search_paths,
-        .output_kind = sable::OutputKind::Exe,
+        .output_kind = sable::default_output_kind(),
         .healing_mode = sable::ast::HealingMode::Off,
         .debug_info = false,
         .collect_line_map = true,
@@ -441,7 +587,7 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
             safe_size = remaining;
         }
         auto bytes = std::span<const std::uint8_t>(result.code).subspan(safe_offset, safe_size);
-        std::vector<sable::pe::LineMapEntry> selected_line_map;
+        std::vector<sable::LineMapEntry> selected_line_map;
         for (const auto& entry : result.line_map) {
             if (entry.code_offset < safe_offset) {
                 continue;
@@ -582,107 +728,56 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
                 outname = outname.substr(0, outname.size() - 3);
             }
             
-            if (sable::output_is_dll(output_kind)) {
-                outname += ".dll";
-                auto main_offset = require_main_offset(result);
-                if (!main_offset) {
-                    std::print(std::cerr, "\033[1;91merror\033[0m: no 'main' function found; cannot generate a DLL entry point\n");
-                    return 1;
+            outname += std::string(sable::output_kind_extension(output_kind));
+            auto main_offset = require_main_offset(result);
+            if (!main_offset) {
+                std::print(std::cerr, "\033[1;91merror\033[0m: no 'main' function found; cannot generate a {} entry point\n",
+                    sable::output_kind_name(output_kind));
+                return 1;
+            }
+
+            auto img_start = now();
+            auto img = generate_native_image(
+                output_kind,
+                result,
+                *main_offset,
+                project_debug ? source : std::string{},
+                project_debug,
+                project_healing,
+                !quiet);
+            if (!img.error.empty()) {
+                std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", img.error);
+                return 1;
+            }
+            if (timings) {
+                add_stage_timing(img.timing_label, elapsed_ms(img_start, now()));
+            }
+            if (!quiet) {
+                for (const auto& err : img.warnings) {
+                    std::println("\033[1;93m{}\033[0m {}", img.warn_prefix, err);
                 }
-                
-                sable::pe::PeImageGenerator dll_gen;
-                auto pe_start = now();
-                auto dll_bytes = dll_gen.generate({
-                    .code = result.code,
-                    .main_offset = *main_offset,
-                    .alloc_console = true,
-                    .iat_fixups = result.iat_fixups,
-                    .debug_source = project_debug ? source : std::string{},
-                    .line_map = project_debug ? result.line_map : std::vector<sable::pe::LineMapEntry>{},
-                    .healing_mode = project_healing,
-                    .output_kind = sable::OutputKind::Dll,
-                    .writable_text = result.needs_writable_text,
-                });
-                if (timings) {
-                    add_stage_timing("driver.pe_generate", elapsed_ms(pe_start, now()));
-                }
-                
-                if (!quiet) {
-                    auto validate_start = now();
-                    auto pe_errors = sable::pe::PeImageGenerator::validate_pe(dll_bytes);
-                    for (const auto& err : pe_errors) {
-                        std::println("\033[1;93mPE warning:\033[0m {}", err);
-                    }
-                    if (timings) {
-                        add_stage_timing("driver.pe_validate", elapsed_ms(validate_start, now()));
-                    }
-                }
-                
-                auto write_start = now();
-                auto write_err = write_binary_file(outname, dll_bytes.data(), dll_bytes.size());
-                if (!write_err.empty()) {
-                    std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", write_err);
-                    return 1;
-                }
-                if (timings) {
-                    add_stage_timing("driver.write_binary", elapsed_ms(write_start, now()));
-                }
-                
-                if (!quiet) {
-                    std::println("Generated DLL: {} ({} bytes)", outname, dll_bytes.size());
-                    std::println("  Entry point: DllMain -> calls main()");
+            }
+
+            auto write_start = now();
+            auto write_err = write_binary_file(outname, img.bytes.data(), img.bytes.size());
+            if (!write_err.empty()) {
+                std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", write_err);
+                return 1;
+            }
+#ifndef _WIN32
+            if (img.executable_posix) {
+                ::chmod(outname.c_str(), 0755);
+            }
+#endif
+            if (timings) {
+                add_stage_timing("driver.write_binary", elapsed_ms(write_start, now()));
+            }
+
+            if (!quiet) {
+                std::println("Generated {}: {} ({} bytes)", img.kind_label, outname, img.bytes.size());
+                std::println("  Entry point: {}", img.entry_desc);
+                if (sable::output_is_dll(output_kind)) {
                     std::println("  Inject with LoadLibrary or any injector");
-                }
-                
-            } else {
-                outname += ".exe";
-                auto main_offset = require_main_offset(result);
-                if (!main_offset) {
-                    std::print(std::cerr, "\033[1;91merror\033[0m: no 'main' function found; cannot generate an executable entry point\n");
-                    return 1;
-                }
-                
-                sable::pe::PeImageGenerator exe_gen;
-                auto pe_start = now();
-                auto exe_bytes = exe_gen.generate({
-                    .code = result.code,
-                    .main_offset = *main_offset,
-                    .alloc_console = false,
-                    .iat_fixups = result.iat_fixups,
-                    .debug_source = project_debug ? source : std::string{},
-                    .line_map = project_debug ? result.line_map : std::vector<sable::pe::LineMapEntry>{},
-                    .healing_mode = project_healing,
-                    .output_kind = sable::OutputKind::Exe,
-                    .writable_text = result.needs_writable_text,
-                });
-                if (timings) {
-                    add_stage_timing("driver.pe_generate", elapsed_ms(pe_start, now()));
-                }
-                
-                if (!quiet) {
-                    auto validate_start = now();
-                    auto pe_errors = sable::pe::PeImageGenerator::validate_pe(exe_bytes);
-                    for (const auto& err : pe_errors) {
-                        std::println("\033[1;93mPE warning:\033[0m {}", err);
-                    }
-                    if (timings) {
-                        add_stage_timing("driver.pe_validate", elapsed_ms(validate_start, now()));
-                    }
-                }
-                
-                auto write_start = now();
-                auto write_err = write_binary_file(outname, exe_bytes.data(), exe_bytes.size());
-                if (!write_err.empty()) {
-                    std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", write_err);
-                    return 1;
-                }
-                if (timings) {
-                    add_stage_timing("driver.write_binary", elapsed_ms(write_start, now()));
-                }
-                
-                if (!quiet) {
-                    std::println("Generated EXE: {} ({} bytes)", outname, exe_bytes.size());
-                    std::println("  Entry point: exe startup -> calls main()");
                 }
             }
             
@@ -808,7 +903,7 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
     sable::Compiler compiler;
     auto output_kind = project_mode_to_output_kind(config.mode);
     if (!sable::output_is_native_image(output_kind)) {
-        std::print(std::cerr, "\033[1;91merror\033[0m: invalid project mode '{}'; expected 'dll' or 'exe'\n", config.mode);
+        std::print(std::cerr, "\033[1;91merror\033[0m: invalid project mode '{}'; expected 'exe', 'dll', 'elf', 'uefi', or 'bios'\n", config.mode);
         return 1;
     }
     auto compile_start = now();
@@ -835,9 +930,7 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
         std::string outname = config.output;
         if (outname.empty()) {
             outname = config.name;
-            if (sable::output_is_dll(output_kind)) outname += ".dll";
-            else if (sable::output_is_exe(output_kind)) outname += ".exe";
-            else outname += ".sable";
+            outname += std::string(sable::output_kind_extension(output_kind));
         }
         
         std::filesystem::path output_path = config.project_dir / outname;
@@ -852,49 +945,44 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
             
             std::string debug_source = config.debug ? source : "";
             
-            sable::pe::PeImageGenerator pe_gen;
-            auto pe_start = now();
-            auto pe_bytes = pe_gen.generate({
-                .code = result.code,
-                .main_offset = *main_offset,
-                .alloc_console = sable::output_is_dll(output_kind),
-                .iat_fixups = result.iat_fixups,
-                .debug_source = debug_source,
-                .line_map = config.debug ? result.line_map : std::vector<sable::pe::LineMapEntry>{},
-                .healing_mode = config.healing.value_or(sable::ast::HealingMode::Off),
-                .output_kind = output_kind,
-                .writable_text = result.needs_writable_text,
-            });
-            if (timings) {
-                add_stage_timing("driver.pe_generate", elapsed_ms(pe_start, now()));
-            }
-            
-            auto validate_start = now();
-            auto pe_errors = sable::pe::PeImageGenerator::validate_pe(pe_bytes);
-            for (const auto& err : pe_errors) {
-                std::println("\033[1;93mPE warning:\033[0m {}", err);
+            auto img_start = now();
+            auto img = generate_native_image(
+                output_kind,
+                result,
+                *main_offset,
+                debug_source,
+                config.debug,
+                config.healing.value_or(sable::ast::HealingMode::Off),
+                true);
+            if (!img.error.empty()) {
+                std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", img.error);
+                return 1;
             }
             if (timings) {
-                add_stage_timing("driver.pe_validate", elapsed_ms(validate_start, now()));
+                add_stage_timing(img.timing_label, elapsed_ms(img_start, now()));
+            }
+            for (const auto& err : img.warnings) {
+                std::println("\033[1;93m{}\033[0m {}", img.warn_prefix, err);
             }
             
             auto write_start = now();
-            auto write_err = write_binary_file(output_path.string(), pe_bytes.data(), pe_bytes.size());
+            auto write_err = write_binary_file(output_path.string(), img.bytes.data(), img.bytes.size());
             if (!write_err.empty()) {
                 std::print(std::cerr, "\033[1;91merror\033[0m: {}\n", write_err);
                 return 1;
             }
+#ifndef _WIN32
+            if (img.executable_posix) {
+                ::chmod(output_path.string().c_str(), 0755);
+            }
+#endif
             if (timings) {
                 add_stage_timing("driver.write_binary", elapsed_ms(write_start, now()));
             }
             
             std::println("\n\033[1;92mBuild successful!\033[0m");
-            std::println("Output: {} ({} bytes)", output_path.string(), pe_bytes.size());
-            if (sable::output_is_exe(output_kind)) {
-                std::println("Entry point: exe startup -> calls main()");
-            } else {
-                std::println("Entry point: DllMain -> calls main()");
-            }
+            std::println("Output: {} ({} bytes)", output_path.string(), img.bytes.size());
+            std::println("Entry point: {}", img.entry_desc);
             if (config.debug) {
                 std::println("\033[1;93mDebug mode:\033[0m Source in .src, line map in .srcmap ({} entries)", result.line_map.size());
             }
@@ -931,11 +1019,25 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
 
 export int main(int argc, char* argv[]) {
     try {
-        // enable ansi escape codes on windows
-        HANDLE stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        DWORD console_mode = 0;
-        GetConsoleMode(stdout_handle, &console_mode);
-        SetConsoleMode(stdout_handle, console_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        bool headless = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--headless") {
+                headless = true;
+                break;
+            }
+        }
+#ifdef _WIN32
+        // enable ansi escape codes on windows when not headless
+        if (!headless) {
+            HANDLE stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD console_mode = 0;
+            if (stdout_handle != INVALID_HANDLE_VALUE && GetConsoleMode(stdout_handle, &console_mode)) {
+                SetConsoleMode(stdout_handle, console_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+#else
+        (void)headless;
+#endif
 
         if (argc < 2) {
             print_usage();
@@ -1006,7 +1108,7 @@ export int main(int argc, char* argv[]) {
         bool timings = false;
         bool fast_mode = false;
         bool vectorize = true;
-        auto output_kind = sable::OutputKind::Exe;
+        auto output_kind = sable::default_output_kind();
         std::string filename;
 
         sable::warnings::WarningPolicy warning_policy;
@@ -1024,8 +1126,18 @@ export int main(int argc, char* argv[]) {
                 fast_mode = true;
             } else if (arg == "--quiet" || arg == "-q") {
                 quiet = true;
+            } else if (arg == "--exe") {
+                output_kind = sable::OutputKind::Exe;
             } else if (arg == "--dll") {
                 output_kind = sable::OutputKind::Dll;
+            } else if (arg == "--elf" || arg == "--linux") {
+                output_kind = sable::OutputKind::Elf;
+            } else if (arg == "--uefi" || arg == "--efi") {
+                output_kind = sable::OutputKind::Uefi;
+            } else if (arg == "--bios") {
+                output_kind = sable::OutputKind::Bios;
+            } else if (arg == "--headless") {
+                // handled above
             } else if (arg == "--no-vectorize" || arg == "--no-simd") {
                 vectorize = false;
             } else if (arg == "-Werror") {

@@ -2,12 +2,32 @@
 
 module;
 
-// windows headers must go in global module fragment
+#ifndef SABLE_BACKEND_WINDOWS
+#define SABLE_BACKEND_WINDOWS 1
+#endif
+#ifndef SABLE_BACKEND_LINUX
+#define SABLE_BACKEND_LINUX 1
+#endif
+#ifndef SABLE_BACKEND_UEFI
+#define SABLE_BACKEND_UEFI 1
+#endif
+#if !SABLE_BACKEND_WINDOWS && !SABLE_BACKEND_LINUX && !SABLE_BACKEND_UEFI
+#error "At least one Sable backend (SABLE_BACKEND_WINDOWS, SABLE_BACKEND_LINUX, SABLE_BACKEND_UEFI) must be enabled"
+#endif
+#include <cstdio>
+#include <cerrno>
+
+// platform headers must go in global module fragment
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <cstdio>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 export module sable;
@@ -18,7 +38,15 @@ export import sable.parser;
 export import sable.ast;
 export import sable.codegen;
 export import sable.x64;
+#if SABLE_BACKEND_WINDOWS
 export import sable.pe;
+#endif
+#if SABLE_BACKEND_LINUX
+export import sable.elf;
+#endif
+#if SABLE_BACKEND_UEFI
+export import sable.uefi;
+#endif
 export import sable.errors;
 export import sable.warnings;
 
@@ -384,6 +412,9 @@ extern "C" std::int64_t sable_get_module_str(const char* name) { return 0; }
 extern "C" std::int64_t sable_load_library(std::int64_t name_handle) { return 0; }
 extern "C" std::int64_t sable_get_proc(std::int64_t module, std::int64_t name_handle) { return 0; }
 extern "C" std::int64_t sable_get_last_error() { return 0; }
+extern "C" std::int64_t sable_alloc_console() { return 0; }
+extern "C" void sable_free_console() {}
+extern "C" void sable_set_console_title(std::int64_t) {}
 extern "C" std::int64_t sable_virtual_protect(std::int64_t address, std::int64_t size, std::int64_t new_protect) { return -1; }
 extern "C" std::int64_t sable_read_process_memory(std::int64_t process, std::int64_t address, std::int64_t buffer, std::int64_t size) { return -1; }
 extern "C" std::int64_t sable_write_process_memory(std::int64_t process, std::int64_t address, std::int64_t buffer, std::int64_t size) { return -1; }
@@ -546,10 +577,10 @@ public:
         std::vector<FunctionArtifact> functions;
         
         // iat fixups for pe generation
-        std::vector<pe::IatFixup> iat_fixups;
+        std::vector<IatFixup> iat_fixups;
         
         // instruction offset -> source line mapping
-        std::vector<pe::LineMapEntry> line_map;
+        std::vector<LineMapEntry> line_map;
         
         // set when code has a writable slot in .text for globals base ptr
         bool needs_writable_text = false;
@@ -675,11 +706,35 @@ public:
         codegen.set_project_root(project_root);
         codegen.set_import_search_paths(import_search_paths);
         
-        // pe layout needs to know startup code size so codegen offsets are correct
+        if (!output_backend_enabled(output_kind)) {
+            result.errors.push_back(std::format(
+                "target backend '{}' is disabled in this compiler build",
+                output_kind_name(output_kind)));
+            return result;
+        }
+
+        // native image layout needs startup code size so codegen offsets are correct
         if (output_is_native_image(output_kind)) {
             bool debug_mode = healing_mode != ast::HealingMode::Off;
-            auto layout = pe::PeImageGenerator::compute_layout(debug_mode, output_kind);
-            codegen.set_user_code_offset(layout.startup_code_size);
+            std::size_t startup_code_size = 0;
+            if (output_is_pe(output_kind)) {
+#if SABLE_BACKEND_WINDOWS
+                startup_code_size = pe::PeImageGenerator::compute_layout(debug_mode, output_kind).startup_code_size;
+#endif
+            } else if (output_is_elf(output_kind)) {
+#if SABLE_BACKEND_LINUX
+                startup_code_size = elf::ElfImageGenerator::compute_layout(debug_mode).startup_code_size;
+#endif
+            } else if (output_is_uefi(output_kind)) {
+#if SABLE_BACKEND_UEFI
+                startup_code_size = uefi::UefiImageGenerator::compute_layout(debug_mode).startup_code_size;
+#endif
+            } else if (output_is_bios(output_kind)) {
+#if SABLE_BACKEND_UEFI
+                startup_code_size = uefi::BiosImageGenerator::compute_layout(debug_mode).startup_code_size;
+#endif
+            }
+            codegen.set_user_code_offset(startup_code_size);
         }
         if (opts.collect_timings) {
             append_timing(result.timings, "compiler.setup_codegen", elapsed_ms(codegen_setup_start, now()));
@@ -765,7 +820,11 @@ public:
     std::expected<std::int64_t, std::string> compile_and_run(const CompileOptions& opts) {
         reset_runtime_state();
         auto run_opts = opts;
+#ifdef _WIN32
         run_opts.output_kind = OutputKind::Exe;
+#else
+        run_opts.output_kind = OutputKind::Elf;
+#endif
         auto result = compile(run_opts);
         
         if (!result.success) {
@@ -787,7 +846,7 @@ public:
             std::print(std::cerr, "\033[1;93mwarning:\033[0m {}\n", warning);
         }
 
-        #ifdef _WIN32
+        #if defined(_WIN32) && SABLE_BACKEND_WINDOWS
         pe::PeImageGenerator exe_gen;
         auto exe_bytes = exe_gen.generate({
             .code = result.code,
@@ -795,7 +854,7 @@ public:
             .alloc_console = false,
             .iat_fixups = result.iat_fixups,
             .debug_source = opts.debug_info ? std::string(opts.source) : std::string{},
-            .line_map = opts.debug_info ? result.line_map : std::vector<pe::LineMapEntry>{},
+            .line_map = opts.debug_info ? result.line_map : std::vector<LineMapEntry>{},
             .healing_mode = opts.healing_mode,
             .output_kind = OutputKind::Exe,
             .writable_text = result.needs_writable_text,
@@ -905,8 +964,89 @@ public:
         std::filesystem::remove(exe_path, ec);
 
         return static_cast<std::int64_t>(exit_code);
+        #elif !defined(_WIN32) && SABLE_BACKEND_LINUX
+        elf::ElfImageGenerator elf_gen;
+        auto elf_bytes = elf_gen.generate({
+            .code = result.code,
+            .main_offset = result.main_offset.value(),
+            .iat_fixups = result.iat_fixups,
+            .debug_source = opts.debug_info ? std::string(opts.source) : std::string{},
+            .line_map = opts.debug_info ? result.line_map : std::vector<LineMapEntry>{},
+            .healing_mode = opts.healing_mode,
+            .writable_text = result.needs_writable_text,
+        });
+
+        auto temp_dir = std::filesystem::temp_directory_path();
+        std::string tmpl = (temp_dir / "sable_run_XXXXXX").string();
+        std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+        tmpl_buf.push_back('\0');
+        int tmp_fd = ::mkstemp(tmpl_buf.data());
+        if (tmp_fd < 0) {
+            return std::unexpected("failed to create temp file for --run");
+        }
+        std::string elf_path(tmpl_buf.data());
+
+        std::size_t written = 0;
+        while (written < elf_bytes.size()) {
+            ssize_t n = ::write(tmp_fd, elf_bytes.data() + written, elf_bytes.size() - written);
+            if (n <= 0) {
+                ::close(tmp_fd);
+                ::unlink(elf_path.c_str());
+                return std::unexpected(std::format("failed writing temp executable: {}", elf_path));
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        ::fchmod(tmp_fd, 0755);
+        ::close(tmp_fd);
+
+        int pipefd[2]{-1, -1};
+        if (::pipe(pipefd) != 0) {
+            ::unlink(elf_path.c_str());
+            return std::unexpected("failed to create output pipe for --run");
+        }
+
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            ::unlink(elf_path.c_str());
+            return std::unexpected("failed to fork for --run");
+        }
+        if (pid == 0) {
+            ::close(pipefd[0]);
+            ::dup2(pipefd[1], STDOUT_FILENO);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[1]);
+            char* argv_exec[] = {elf_path.data(), nullptr};
+            ::execv(elf_path.c_str(), argv_exec);
+            ::_exit(127);
+        }
+
+        ::close(pipefd[1]);
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+            if (n <= 0) break;
+            std::cout.write(buf, n);
+            std::cout.flush();
+        }
+        ::close(pipefd[0]);
+
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) break;
+        }
+        ::unlink(elf_path.c_str());
+
+        if (WIFEXITED(status)) {
+            return static_cast<std::int64_t>(WEXITSTATUS(status));
+        }
+        if (WIFSIGNALED(status)) {
+            return static_cast<std::int64_t>(128 + WTERMSIG(status));
+        }
+        return static_cast<std::int64_t>(1);
         #else
-        return std::unexpected("execution not supported on this platform");
+        return std::unexpected("execution not supported in this build configuration");
         #endif
     }
 

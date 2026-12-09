@@ -45,6 +45,11 @@
   <ImportGroup Label="PropertySheets">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" />
   </ImportGroup>
+  <PropertyGroup Label="SableBackends">
+    <SableBackendWindows Condition="'$(SableBackendWindows)'==''">1</SableBackendWindows>
+    <SableBackendLinux Condition="'$(SableBackendLinux)'==''">1</SableBackendLinux>
+    <SableBackendUefi Condition="'$(SableBackendUefi)'==''">1</SableBackendUefi>
+  </PropertyGroup>
   <PropertyGroup>
     <OutDir>$(SolutionDir)bin\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)obj\$(Configuration)\</IntDir>
@@ -55,7 +60,7 @@
       <WarningLevel>Level4</WarningLevel>
       <Optimization>Disabled</Optimization>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;OPUS_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;OPUS_DEBUG;SABLE_BACKEND_WINDOWS=$(SableBackendWindows);SABLE_BACKEND_LINUX=$(SableBackendLinux);SABLE_BACKEND_UEFI=$(SableBackendUefi);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <EnableModules>true</EnableModules>
@@ -77,7 +82,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>false</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;SABLE_BACKEND_WINDOWS=$(SableBackendWindows);SABLE_BACKEND_LINUX=$(SableBackendLinux);SABLE_BACKEND_UEFI=$(SableBackendUefi);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <EnableModules>true</EnableModules>
@@ -104,7 +109,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;SABLE_BACKEND_WINDOWS=$(SableBackendWindows);SABLE_BACKEND_LINUX=$(SableBackendLinux);SABLE_BACKEND_UEFI=$(SableBackendUefi);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <EnableModules>true</EnableModules>
@@ -135,7 +140,9 @@
     <ClCompile Include="src\codegen.ixx" />
     <ClCompile Include="src\x64.ixx" />
     <ClCompile Include="src\vectorize.ixx" />
-    <ClCompile Include="src\pe.ixx" />
+    <ClCompile Include="src\pe.ixx" Condition="'$(SableBackendWindows)'=='1'" />
+    <ClCompile Include="src\elf.ixx" Condition="'$(SableBackendLinux)'=='1'" />
+    <ClCompile Include="src\uefi.ixx" Condition="'$(SableBackendUefi)'=='1'" />
     <ClCompile Include="src\project.ixx" />
     <ClCompile Include="src\errors.ixx" />
   </ItemGroup>

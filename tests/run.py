@@ -23,7 +23,15 @@ def normalize(text):
 
 
 def command(binary, *args):
-    return ([] if os.name == 'nt' else ['wine']) + [str(binary), *map(str, args)]
+    use_wine = (os.name != 'nt') and str(binary).lower().endswith('.exe')
+    if use_wine:
+        try:
+            with open(binary, 'rb') as f:
+                if f.read(4) == b'\x7fELF':
+                    use_wine = False
+        except OSError:
+            pass
+    return (['wine'] if use_wine else []) + [str(binary), *map(str, args)]
 
 
 def invoke(argv, cwd, timeout):
@@ -68,7 +76,10 @@ def check_crash(proc):
 
 
 @contextmanager
-def isolated_runtime(workspace):
+def isolated_runtime(workspace, use_wine=True):
+    if os.name != 'nt' and not use_wine:
+        yield
+        return
     if os.name == 'nt':
         # children inherit this; suppress windows fault dialogs, not exit status
         import ctypes
@@ -157,7 +168,7 @@ def check_rejection(proc, expected=None):
         raise AssertionError(f'missing expected diagnostic: {expected!r}\n{proc.stdout}')
 
 
-def execute(case, compiler, workspace, timeout):
+def execute(case, compiler, workspace, timeout, target='exe'):
     start = time.perf_counter()
     result = {'name': case['Name'], 'kind': case['kind'], 'status': 'PASS', 'error': ''}
     if case.get('skip'):
@@ -183,8 +194,18 @@ def execute(case, compiler, workspace, timeout):
             (isolated / 'sable.project').write_text(
                 'project Recovery {\n'
                 f'    entry: "{source.name}"\n'
-                '    mode: "exe"\n    debug: true\n    healing: "auto"\n}\n')
-        args = ['build', source] if 'project' in kind else ['--run', source] if kind == 'run' else [source]
+                f'    mode: "{target}"\n    debug: true\n    healing: "auto"\n}}\n')
+        target_flag = ['--elf'] if target == 'elf' else ['--exe']
+        if 'project' in kind:
+            if target == 'elf' and kind == 'project':
+                proj_text = source.read_text()
+                proj_text = proj_text.replace('mode: "exe"', 'mode: "elf"')
+                source.write_text(proj_text)
+            args = ['build', source]
+        elif kind == 'run':
+            args = ['--run', source]
+        else:
+            args = [*target_flag, source]
         build_cwd = workspace
         if case.get('BareProjectPath'):
             args = ['build', source.name]
@@ -204,7 +225,13 @@ def execute(case, compiler, workspace, timeout):
                 if proc.returncode != case['ExpectedExit'] or normalize(run_stdout) != normalize(case['ExpectedOutput']):
                     raise AssertionError(f"expected output {case['ExpectedOutput']!r}, got {run_stdout!r}")
             else:
-                exe = workspace / case['ExeFile'] if kind == 'project' else source.with_suffix('.exe')
+                if kind == 'project':
+                    exe_rel = case['ExeFile']
+                    exe = workspace / (exe_rel[:-4] if target == 'elf' and exe_rel.lower().endswith('.exe') else exe_rel)
+                    if target == 'elf' and not exe.is_file() and (workspace / exe_rel).is_file():
+                        exe = workspace / exe_rel
+                else:
+                    exe = source.with_suffix('') if target == 'elf' else source.with_suffix('.exe')
                 if not exe.is_file():
                     raise AssertionError(f'missing output binary: {exe}')
                 if kind in ('project', 'stress'):
@@ -232,6 +259,7 @@ def main():
     parser.add_argument('--compiler', '-c', type=Path, default=default_compiler)
     parser.add_argument('--jobs', '-j', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=30)
+    parser.add_argument('--target', choices=('auto', 'exe', 'elf'), default='auto')
     parser.add_argument('--filter', '-f', default='')
     parser.add_argument('--verbose', '-v', action='store_true')
     parser.add_argument('--count', action='store_true')
@@ -256,10 +284,14 @@ def main():
         for folder in ('tests', 'stdlib'):
             shutil.copytree(ROOT / folder, workspace / folder,
                             ignore=shutil.ignore_patterns('*.exe', '*.dll', '__pycache__'))
-        with isolated_runtime(workspace):
+        target = args.target
+        if target == 'auto':
+            target = 'exe' if (os.name == 'nt' or compiler.suffix.lower() == '.exe') else 'elf'
+        use_wine = (target == 'exe') or (compiler.suffix.lower() == '.exe')
+        with isolated_runtime(workspace, use_wine=use_wine):
             pool = ThreadPoolExecutor(max_workers=args.jobs)
             try:
-                futures = [pool.submit(execute, case, compiler, workspace, args.timeout) for case in cases]
+                futures = [pool.submit(execute, case, compiler, workspace, args.timeout, target) for case in cases]
                 for future in as_completed(futures):
                     result = future.result()
                     results.append(result)

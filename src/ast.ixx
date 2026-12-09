@@ -44,9 +44,11 @@ struct StmtSuite {
     using size_type = StmtBlock::size_type;
     using value_type = StmtBlock::value_type;
 
-    StmtSuite() = default;
-    StmtSuite(StmtBlock block)
-        : stmts(std::move(block)) {}
+    StmtSuite();
+    StmtSuite(StmtBlock block);
+    ~StmtSuite();
+    StmtSuite(StmtSuite&&) noexcept;
+    StmtSuite& operator=(StmtSuite&&) noexcept;
 
     [[nodiscard]] bool empty() const noexcept { return stmts.empty(); }
     [[nodiscard]] size_type size() const noexcept { return stmts.size(); }
@@ -1422,7 +1424,7 @@ template<typename NodeT>
     if (project.name.empty()) {
         report("project name cannot be empty");
     }
-    if (!project.mode.empty() && project.mode != "dll" && project.mode != "exe") {
+    if (!project.mode.empty() && project.mode != "dll" && project.mode != "exe" && project.mode != "elf" && project.mode != "linux" && project.mode != "uefi" && project.mode != "efi" && project.mode != "bios") {
         report(std::format("project mode must be 'dll' or 'exe', got '{}'", project.mode));
     }
     for (const auto& include : project.includes) {
@@ -1433,5 +1435,11 @@ template<typename NodeT>
 
     return errors;
 }
+
+inline StmtSuite::StmtSuite() = default;
+inline StmtSuite::StmtSuite(StmtBlock block) : stmts(std::move(block)) {}
+inline StmtSuite::~StmtSuite() = default;
+inline StmtSuite::StmtSuite(StmtSuite&&) noexcept = default;
+inline StmtSuite& StmtSuite::operator=(StmtSuite&&) noexcept = default;
 
 } // namespace sable::ast

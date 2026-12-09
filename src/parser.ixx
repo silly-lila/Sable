@@ -2569,7 +2569,7 @@ private:
                     if (!value) {
                         return false;
                     }
-                    if (*value != "dll" && *value != "exe") {
+                    if (*value != "dll" && *value != "exe" && *value != "elf" && *value != "linux" && *value != "uefi" && *value != "efi" && *value != "bios") {
                         error(with_suggestion(
                             std::format("invalid project mode: '{}', expected 'dll' or 'exe'", *value),
                             *value,

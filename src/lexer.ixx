@@ -311,8 +311,16 @@ private:
             if (is_f32_suffix && !parse_text.empty()) {
                 parse_text = parse_text.substr(0, parse_text.size() - 1);
             }
+#if defined(_WIN32)
             auto parsed = std::from_chars(parse_text.data(), parse_text.data() + parse_text.size(), dval);
-            if (consumed_all(parse_text.data(), parse_text.data() + parse_text.size(), parsed)) {
+            bool ok = consumed_all(parse_text.data(), parse_text.data() + parse_text.size(), parsed);
+#else
+            std::string flt_buf(parse_text);
+            char* flt_end = nullptr;
+            dval = std::strtod(flt_buf.c_str(), &flt_end);
+            bool ok = (flt_end == flt_buf.c_str() + flt_buf.size()) && std::isfinite(dval);
+#endif
+            if (ok) {
                 tok.value = dval;
             } else {
                 tok.kind = TokenKind::Error;

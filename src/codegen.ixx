@@ -1,12 +1,26 @@
 // codegen - AST to x64
 
+module;
+
+#ifndef SABLE_BACKEND_WINDOWS
+#define SABLE_BACKEND_WINDOWS 1
+#endif
+#ifndef SABLE_BACKEND_LINUX
+#define SABLE_BACKEND_LINUX 1
+#endif
+#ifndef SABLE_BACKEND_UEFI
+#define SABLE_BACKEND_UEFI 1
+#endif
+#if !SABLE_BACKEND_WINDOWS && !SABLE_BACKEND_LINUX && !SABLE_BACKEND_UEFI
+#error "At least one Sable backend (SABLE_BACKEND_WINDOWS, SABLE_BACKEND_LINUX, SABLE_BACKEND_UEFI) must be enabled"
+#endif
+
 export module sable.codegen;
 
 import sable.types;
 import sable.ast;
 import sable.errors;
 import sable.x64;
-import sable.pe;
 import sable.lexer;
 import sable.parser;
 import sable.stdlib;
@@ -194,23 +208,58 @@ public:
 
     void set_output_kind(OutputKind kind) {
         output_kind_ = kind;
-        print_offset_ = pe::PeImageGenerator::DLL_PRINT_OFFSET;
-        set_title_offset_ = pe::PeImageGenerator::DLL_SET_TITLE_OFFSET;
-        alloc_console_offset_ = pe::PeImageGenerator::DLL_ALLOC_CONSOLE_OFFSET;
-        print_hex_offset_ = pe::PeImageGenerator::DLL_PRINT_HEX_OFFSET;
-        crash_handler_offset_ = pe::PeImageGenerator::CRASH_HANDLER_OFFSET;
-        if (output_is_exe(output_kind_)) {
-            print_offset_ = pe::PeImageGenerator::EXE_PRINT_OFFSET;
-            set_title_offset_ = pe::PeImageGenerator::EXE_SET_TITLE_OFFSET;
-            alloc_console_offset_ = pe::PeImageGenerator::EXE_ALLOC_CONSOLE_OFFSET;
-            print_hex_offset_ = pe::PeImageGenerator::EXE_PRINT_HEX_OFFSET;
-            crash_handler_offset_ = pe::PeImageGenerator::EXE_CRASH_HANDLER_OFFSET;
+        print_offset_ = startup_layout::EXE_PRINT_OFFSET;
+        set_title_offset_ = startup_layout::EXE_SET_TITLE_OFFSET;
+        alloc_console_offset_ = startup_layout::EXE_ALLOC_CONSOLE_OFFSET;
+        print_hex_offset_ = startup_layout::EXE_PRINT_HEX_OFFSET;
+        crash_handler_offset_ = startup_layout::EXE_CRASH_HANDLER_OFFSET;
+#if SABLE_BACKEND_WINDOWS
+        if (output_is_dll(output_kind_)) {
+            print_offset_ = startup_layout::DLL_PRINT_OFFSET;
+            set_title_offset_ = startup_layout::DLL_SET_TITLE_OFFSET;
+            alloc_console_offset_ = startup_layout::DLL_ALLOC_CONSOLE_OFFSET;
+            print_hex_offset_ = startup_layout::DLL_PRINT_HEX_OFFSET;
+            crash_handler_offset_ = startup_layout::DLL_CRASH_HANDLER_OFFSET;
+            return;
         }
+        if (output_is_exe(output_kind_)) {
+            print_offset_ = startup_layout::EXE_PRINT_OFFSET;
+            set_title_offset_ = startup_layout::EXE_SET_TITLE_OFFSET;
+            alloc_console_offset_ = startup_layout::EXE_ALLOC_CONSOLE_OFFSET;
+            print_hex_offset_ = startup_layout::EXE_PRINT_HEX_OFFSET;
+            crash_handler_offset_ = startup_layout::EXE_CRASH_HANDLER_OFFSET;
+            return;
+        }
+#endif
+#if SABLE_BACKEND_LINUX
+        if (output_is_elf(output_kind_)) {
+            print_offset_ = startup_layout::EXE_PRINT_OFFSET;
+            set_title_offset_ = startup_layout::EXE_SET_TITLE_OFFSET;
+            alloc_console_offset_ = startup_layout::EXE_ALLOC_CONSOLE_OFFSET;
+            print_hex_offset_ = startup_layout::EXE_PRINT_HEX_OFFSET;
+            crash_handler_offset_ = startup_layout::EXE_CRASH_HANDLER_OFFSET;
+            return;
+        }
+#endif
+#if SABLE_BACKEND_UEFI
+        if (output_is_freestanding(output_kind_)) {
+            print_offset_ = startup_layout::UEFI_PRINT_OFFSET;
+            set_title_offset_ = startup_layout::UEFI_SET_TITLE_OFFSET;
+            alloc_console_offset_ = startup_layout::UEFI_ALLOC_CONSOLE_OFFSET;
+            print_hex_offset_ = startup_layout::UEFI_PRINT_HEX_OFFSET;
+            crash_handler_offset_ = startup_layout::UEFI_CRASH_HANDLER_OFFSET;
+            return;
+        }
+#endif
     }
 
     bool is_native_image_output() const { return output_is_native_image(output_kind_); }
     bool is_exe_output() const { return output_is_exe(output_kind_); }
     bool is_dll_output() const { return output_is_dll(output_kind_); }
+    bool is_elf_output() const { return output_is_elf(output_kind_); }
+    bool is_uefi_output() const { return output_is_uefi(output_kind_); }
+    bool is_bios_output() const { return output_is_bios(output_kind_); }
+    bool is_freestanding_output() const { return output_is_freestanding(output_kind_); }
     void set_collect_line_map(bool enabled) { collect_line_map_ = enabled; }
     void set_collect_timings(bool enabled) { collect_timings_ = enabled; }
     void set_vectorize(bool enabled) { vectorize_enabled_ = enabled; }
@@ -402,17 +451,17 @@ public:
     bool has_global_slot() const { return has_global_slot_ || has_pfor_pool_slot_; }
     
     // return fixups using the pe named struct
-    std::vector<pe::IatFixup> get_iat_fixups() const {
-        std::vector<pe::IatFixup> result;
+    std::vector<sable::IatFixup> get_iat_fixups() const {
+        std::vector<sable::IatFixup> result;
         for (const auto& f : iat_fixups_) {
             result.push_back({f.patch_site, f.iat_offset});
         }
         return result;
     }
     
-    // return line map using the pe named struct
-    std::vector<pe::LineMapEntry> get_line_map() const {
-        std::vector<pe::LineMapEntry> result;
+    // return line map using the shared LineMapEntry struct
+    std::vector<sable::LineMapEntry> get_line_map() const {
+        std::vector<sable::LineMapEntry> result;
         for (const auto& e : line_map_) {
             result.push_back({static_cast<std::uint32_t>(e.offset), e.line});
         }
@@ -720,7 +769,7 @@ private:
     // iat fixups - patched once we know where .data lands
     struct IATFixup {
         std::size_t patch_site;  // disp32 position in code buffer
-        std::size_t iat_offset;  // slot in IAT (pe::iat::*)
+        std::size_t iat_offset;  // slot in IAT (iat::*)
     };
     std::vector<IATFixup> iat_fixups_;
     
@@ -747,11 +796,11 @@ private:
         }
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
         emit_.mov_imm32(x64::Reg::R8, size);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         return true;
     }
@@ -760,11 +809,11 @@ private:
         // sub 40 = 32 shadow + 8 for the extra slot, keeps RSP 16-aligned at CALL
         emit_.sub_imm(x64::Reg::RSP, 40);
         emit_.mov_store(x64::Reg::RSP, 32, ptr_reg);  // save ptr in the extra slot
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
         emit_.mov_load(x64::Reg::R8, x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapFree);
+        emit_iat_call_raw(iat::HeapFree);
         emit_.add_smart(x64::Reg::RSP, 40);
         return true;
     }
@@ -776,7 +825,7 @@ private:
         emit_.mov_imm32(x64::Reg::RAX, 0);
         emit_.mov_store(x64::Reg::RSP, 32, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateThread);
+        emit_iat_call_raw(iat::CreateThread);
         emit_.add_smart(x64::Reg::RSP, 48);
         return true;
     }
@@ -784,14 +833,14 @@ private:
     [[nodiscard]] bool emit_thread_wait_call() {
         emit_.mov_imm32(x64::Reg::RDX, -1);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::WaitForSingleObject);
+        emit_iat_call_raw(iat::WaitForSingleObject);
         emit_.add_smart(x64::Reg::RSP, 32);
         return true;
     }
 
     [[nodiscard]] bool emit_close_handle_call() {
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.add_smart(x64::Reg::RSP, 32);
         return true;
     }
@@ -998,14 +1047,14 @@ private:
     RuntimePointers rt_;
 
     OutputKind output_kind_ = OutputKind::Raw;
-    std::size_t user_code_offset_ = pe::PeImageGenerator::STARTUP_CODE_SIZE;  // default to debug layout
+    std::size_t user_code_offset_ = startup_layout::DEFAULT_STARTUP_CODE_SIZE;  // default to debug layout
 
     // runtime routine offsets in .text - set from the current native-image output kind
-    std::size_t print_offset_ = pe::PeImageGenerator::DLL_PRINT_OFFSET;
-    std::size_t set_title_offset_ = pe::PeImageGenerator::DLL_SET_TITLE_OFFSET;
-    std::size_t alloc_console_offset_ = pe::PeImageGenerator::DLL_ALLOC_CONSOLE_OFFSET;
-    std::size_t print_hex_offset_ = pe::PeImageGenerator::DLL_PRINT_HEX_OFFSET;
-    std::size_t crash_handler_offset_ = pe::PeImageGenerator::CRASH_HANDLER_OFFSET;
+    std::size_t print_offset_ = startup_layout::DLL_PRINT_OFFSET;
+    std::size_t set_title_offset_ = startup_layout::DLL_SET_TITLE_OFFSET;
+    std::size_t alloc_console_offset_ = startup_layout::DLL_ALLOC_CONSOLE_OFFSET;
+    std::size_t print_hex_offset_ = startup_layout::DLL_PRINT_HEX_OFFSET;
+    std::size_t crash_handler_offset_ = startup_layout::DLL_CRASH_HANDLER_OFFSET;
 
     // thread entry stubs - one per spawned function
     // maps function name -> offset in code buffer where the stub lives
@@ -1127,7 +1176,7 @@ private:
                 emit_.xor_(x64::Reg::R8, x64::Reg::R8);
                 emit_.xor_(x64::Reg::R9, x64::Reg::R9);
                 emit_.sub_imm(x64::Reg::RSP, 32);
-                emit_iat_call_raw(pe::iat::RaiseException);
+                emit_iat_call_raw(iat::RaiseException);
                 emit_.add_smart(x64::Reg::RSP, 32);
                 return true;
             }},
@@ -6082,7 +6131,7 @@ private:
             emit_.push(x64::Reg::RAX);  // [stack: count, total_size]
 
             emit_.sub_imm(x64::Reg::RSP, 32);
-            emit_iat_call_raw(pe::iat::GetProcessHeap);
+            emit_iat_call_raw(iat::GetProcessHeap);
             emit_.add_smart(x64::Reg::RSP, 32);
 
             emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
@@ -6090,7 +6139,7 @@ private:
             emit_.pop(x64::Reg::R8);
 
             emit_.sub_imm(x64::Reg::RSP, 32);
-            emit_iat_call_raw(pe::iat::HeapAlloc);
+            emit_iat_call_raw(iat::HeapAlloc);
             emit_.add_smart(x64::Reg::RSP, 32);
 
             emit_.xor_(x64::Reg::RCX, x64::Reg::RCX);
@@ -11454,17 +11503,28 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     emit_.pop(x64::Reg::RAX);
                     return true;
                 }
-                if (is_unsigned) {
-                    emit_.xor_32(x64::Reg::RDX, x64::Reg::RDX);
-                    emit_safe_udiv(rhs);
-                } else {
-                    if (rhs == x64::Reg::RDX) {
-                        // cqo in emit_safe_idiv clobbers RDX; move the divisor somewhere
-                        // safe. push/pop keeps registerized-loop values in R11 alive.
-                        emit_.mov(x64::Reg::R11, x64::Reg::RDX);
-                        rhs = x64::Reg::R11;
+                {
+                    bool save_rdx = reg_is_bound(x64::Reg::RDX);
+                    if (save_rdx) {
+                        emit_.push(x64::Reg::RDX);
                     }
-                    emit_safe_idiv(rhs);
+                    if (is_unsigned) {
+                        if (rhs == x64::Reg::RDX) {
+                            emit_.mov(x64::Reg::R11, x64::Reg::RDX);
+                            rhs = x64::Reg::R11;
+                        }
+                        emit_.xor_32(x64::Reg::RDX, x64::Reg::RDX);
+                        emit_safe_udiv(rhs);
+                    } else {
+                        if (rhs == x64::Reg::RDX) {
+                            emit_.mov(x64::Reg::R11, x64::Reg::RDX);
+                            rhs = x64::Reg::R11;
+                        }
+                        emit_safe_idiv(rhs);
+                    }
+                    if (save_rdx) {
+                        emit_.pop(x64::Reg::RDX);
+                    }
                 }
                 return true;
             case Op::Mod:
@@ -11489,19 +11549,30 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     emit_.pop(x64::Reg::RAX);
                     return true;
                 }
-                if (is_unsigned) {
-                    emit_.xor_32(x64::Reg::RDX, x64::Reg::RDX);
-                    emit_safe_udiv(rhs);
-                } else {
-                    if (rhs == x64::Reg::RDX) {
-                        // cqo in emit_safe_idiv clobbers RDX; move the divisor somewhere
-                        // safe. push/pop keeps registerized-loop values in R11 alive.
-                        emit_.mov(x64::Reg::R11, x64::Reg::RDX);
-                        rhs = x64::Reg::R11;
+                {
+                    bool save_rdx = reg_is_bound(x64::Reg::RDX);
+                    if (save_rdx) {
+                        emit_.push(x64::Reg::RDX);
                     }
-                    emit_safe_idiv(rhs);
+                    if (is_unsigned) {
+                        if (rhs == x64::Reg::RDX) {
+                            emit_.mov(x64::Reg::R11, x64::Reg::RDX);
+                            rhs = x64::Reg::R11;
+                        }
+                        emit_.xor_32(x64::Reg::RDX, x64::Reg::RDX);
+                        emit_safe_udiv(rhs);
+                    } else {
+                        if (rhs == x64::Reg::RDX) {
+                            emit_.mov(x64::Reg::R11, x64::Reg::RDX);
+                            rhs = x64::Reg::R11;
+                        }
+                        emit_safe_idiv(rhs);
+                    }
+                    emit_.mov(dst, x64::Reg::RDX);
+                    if (save_rdx) {
+                        emit_.pop(x64::Reg::RDX);
+                    }
                 }
-                emit_.mov(dst, x64::Reg::RDX);
                 return true;
             case Op::BitAnd:
                 emit_.and_(dst, rhs);
@@ -12383,13 +12454,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             // Use HeapAlloc like generate_dll_malloc
             emit_.sub_imm(x64::Reg::RSP, 32);
             
-            emit_iat_call_raw(pe::iat::GetProcessHeap);
+            emit_iat_call_raw(iat::GetProcessHeap);
             
             emit_.mov(x64::Reg::RCX, x64::Reg::RAX);  // hHeap -> RCX
             emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
             emit_.mov_imm32(x64::Reg::R8, static_cast<std::int32_t>(size));  // size -> R8
             
-            emit_iat_call_raw(pe::iat::HeapAlloc);
+            emit_iat_call_raw(iat::HeapAlloc);
             
             emit_.add_smart(x64::Reg::RSP, 32);
         } else if (rt_.malloc_fn) {
@@ -15085,7 +15156,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     
     // ========================================================================
     // native-image builtins - relative calls into the embedded startup routines
-    // offsets come from pe::PeImageGenerator constexpr chain
+    // offsets come from startup_layout constexpr chain
     // ========================================================================
     
     [[nodiscard]] bool generate_dll_builtin_print(const ast::CallExpr& call) {
@@ -15140,7 +15211,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         if (!generate_expr(*call.args[0])) return false;
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::ExitProcess);
+        emit_iat_call_raw(iat::ExitProcess);
         emit_.add_smart(x64::Reg::RSP, 32);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         return true;
@@ -15317,7 +15388,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x15);
         emit_.buffer().emit32(static_cast<std::uint32_t>(crash_handler_rel));
         
-        emit_iat_call_raw(pe::iat::AddVectoredExceptionHandler);
+        emit_iat_call_raw(iat::AddVectoredExceptionHandler);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         return true;
@@ -15510,7 +15581,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         emit_.sub_imm(x64::Reg::RSP, 32);
         
-        emit_iat_call_raw(pe::iat::Sleep);
+        emit_iat_call_raw(iat::Sleep);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         
@@ -15521,7 +15592,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // get_tick_count() -> int - call Windows GetTickCount64
         emit_.sub_imm(x64::Reg::RSP, 32);
         
-        emit_iat_call_raw(pe::iat::GetTickCount64);
+        emit_iat_call_raw(iat::GetTickCount64);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         // Result in RAX
@@ -15738,7 +15809,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         // push above changed alignment, so reserve 40 not 32 before the call
         emit_.sub_imm(x64::Reg::RSP, 40);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 40);
         
         // set up HeapAlloc args: rcx=heap, rdx=0, r8=size
@@ -15747,7 +15818,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.pop(x64::Reg::R8);  // restore size
         
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         
         return true;
@@ -15780,7 +15851,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         // push above changed alignment, so reserve 40 not 32 before the call
         emit_.sub_imm(x64::Reg::RSP, 40);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 40);
         
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);  // hHeap
@@ -15788,7 +15859,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.pop(x64::Reg::R8);  // ptr from stack
         
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapFree);
+        emit_iat_call_raw(iat::HeapFree);
         emit_.add_smart(x64::Reg::RSP, 32);
         emit_.patch_jump(null_free_exit);
         
@@ -15816,7 +15887,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // get process heap
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         // HeapAlloc(heap, 0, total_size)
@@ -15825,7 +15896,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.pop(x64::Reg::R8);  // total_size  [stack: capacity]
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = allocation base
 
@@ -15970,7 +16041,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.push(x64::Reg::RAX);  // save alloc base (GetProcessHeap clobbers volatiles)
 
         emit_.sub_imm(x64::Reg::RSP, 40);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 40);
 
         // HeapFree(heap, 0, alloc_ptr)
@@ -15979,7 +16050,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.pop(x64::Reg::R8);  // alloc base from stack
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapFree);
+        emit_iat_call_raw(iat::HeapFree);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         return true;
@@ -16012,24 +16083,24 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);       // template = NULL
         emit_.mov_store(x64::Reg::RSP, 48, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateFileA);
+        emit_iat_call_raw(iat::CreateFileA);
         emit_.mov_store(x64::Reg::RSP, 56, x64::Reg::RAX);
         emit_.cmp_imm(x64::Reg::RAX, -1);
         std::size_t create_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
 
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
-        emit_iat_call_raw(pe::iat::GetFileSize);
+        emit_iat_call_raw(iat::GetFileSize);
         emit_.mov_store(x64::Reg::RSP, 64, x64::Reg::RAX);
         emit_.cmp_imm(x64::Reg::RAX, -1);
         std::size_t size_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
 
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
         emit_.mov_load(x64::Reg::R8, x64::Reg::RSP, 64);
         emit_.add_smart(x64::Reg::R8, 1);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.mov_store(x64::Reg::RSP, 72, x64::Reg::RAX);
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         std::size_t alloc_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
@@ -16041,7 +16112,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 32, x64::Reg::RAX);  // overlapped = NULL
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);  // bytesRead = 0
-        emit_iat_call_raw(pe::iat::ReadFile);
+        emit_iat_call_raw(iat::ReadFile);
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         std::size_t read_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
 
@@ -16051,21 +16122,21 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00);  // mov byte [rax], 0
 
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 72);
         emit_.add_smart(x64::Reg::RSP, 96);
         std::size_t done = emit_.jmp_rel32_placeholder();
 
         emit_.patch_jump(read_fail);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
         emit_.mov_load(x64::Reg::R8, x64::Reg::RSP, 72);
-        emit_iat_call_raw(pe::iat::HeapFree);
+        emit_iat_call_raw(iat::HeapFree);
 
         emit_.patch_jump(alloc_fail);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
 
         emit_.patch_jump(size_fail);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
@@ -16110,7 +16181,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);           // template = NULL
         emit_.mov_store(x64::Reg::RSP, 48, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateFileA);
+        emit_iat_call_raw(iat::CreateFileA);
         emit_.mov_store(x64::Reg::RSP, 56, x64::Reg::RAX);  // handle
         emit_.cmp_imm(x64::Reg::RAX, -1);
         std::size_t create_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
@@ -16126,19 +16197,19 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 32, x64::Reg::RAX);  // overlapped = NULL
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);  // bytesWritten = 0
-        emit_iat_call_raw(pe::iat::WriteFile);
+        emit_iat_call_raw(iat::WriteFile);
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         std::size_t write_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
 
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 40);
         emit_.add_smart(x64::Reg::RSP, 96);
         std::size_t done = emit_.jmp_rel32_placeholder();
 
         emit_.patch_jump(write_fail);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
 
         emit_.patch_jump(create_fail);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
@@ -16246,7 +16317,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // GetProcessHeap
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = heap handle
 
@@ -16257,7 +16328,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // stack: [str_a, str_b, len_a, len_b]
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = buffer ptr
 
@@ -16302,14 +16373,14 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // heap alloc 24 bytes (enough for "-9223372036854775808\0")
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);  // hHeap
         emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
         emit_.mov_imm32(x64::Reg::R8, 24);  // 24 bytes
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = buffer
 
@@ -16441,13 +16512,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov(x64::Reg::R8, x64::Reg::RAX);
         emit_.add_smart(x64::Reg::R8, 1);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
@@ -16811,7 +16882,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // stack: [str, start, len, alloc_size]
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = heap handle
 
@@ -16821,7 +16892,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // stack: [str, start, len]
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
         // rax = buffer
 
@@ -16863,13 +16934,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.push(x64::Reg::RAX);  // total bytes
 
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.add_smart(x64::Reg::RSP, 32);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.mov_imm32(x64::Reg::RDX, 8); // HEAP_ZERO_MEMORY
         emit_.pop(x64::Reg::R8);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
@@ -16971,7 +17042,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);                 // template
         emit_.mov_store(x64::Reg::RSP, 48, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateFileA);
+        emit_iat_call_raw(iat::CreateFileA);
         emit_.mov_store(x64::Reg::RSP, 56, x64::Reg::RAX);        // handle
         emit_.cmp_imm(x64::Reg::RAX, -1);
         std::size_t open_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
@@ -16998,7 +17069,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 32, x64::Reg::RAX);        // overlapped = null
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);        // written = 0
-        emit_iat_call_raw(pe::iat::WriteFile);
+        emit_iat_call_raw(iat::WriteFile);
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         std::size_t write_fail = emit_.jcc_rel32(x64::Emitter::CC_E);
 
@@ -17012,7 +17083,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         emit_.patch_jump(loop_done);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 72);
         std::size_t done = emit_.jmp_rel32_placeholder();
 
@@ -17021,7 +17092,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 56);
         emit_.cmp_imm(x64::Reg::RCX, -1);
         std::size_t skip_close = emit_.jcc_rel32(x64::Emitter::CC_E);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.patch_jump(skip_close);
 
         emit_.patch_jump(fail);
@@ -17095,7 +17166,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x4C);
         emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x20);  // lea r9, [rsp+0x20]
         
-        emit_iat_call_raw(pe::iat::VirtualProtect);
+        emit_iat_call_raw(iat::VirtualProtect);
         
         // Return old_protect
         emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x24);
@@ -17129,7 +17200,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         emit_.sub_imm(x64::Reg::RSP, 32);
         
-        emit_iat_call_raw(pe::iat::VirtualAlloc);
+        emit_iat_call_raw(iat::VirtualAlloc);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         
@@ -17155,7 +17226,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         emit_.sub_imm(x64::Reg::RSP, 32);
         
-        emit_iat_call_raw(pe::iat::VirtualFree);
+        emit_iat_call_raw(iat::VirtualFree);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         
@@ -17176,7 +17247,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // 32 bytes shadow space, rsp is already 0 mod 16 from prologue
         emit_.sub_imm(x64::Reg::RSP, 32);
         
-        emit_iat_call_raw(pe::iat::GetModuleHandleA);
+        emit_iat_call_raw(iat::GetModuleHandleA);
         
         emit_.add_smart(x64::Reg::RSP, 32);
         
@@ -18302,7 +18373,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
     [[nodiscard]] bool generate_builtin_ffi_zero_arg(const std::string& fn_name) {
         if (is_native_image_output() && fn_name == "get_current_process_id") {
-            emit_iat_call(pe::iat::GetCurrentProcessId);
+            emit_iat_call(iat::GetCurrentProcessId);
             return true;
         }
         void* fn_ptr = get_ffi_fn(fn_name);
@@ -18327,7 +18398,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
                 }
                 emit_.sub_imm(x64::Reg::RSP, 32);
-                emit_iat_call_raw(pe::iat::LoadLibraryA);
+                emit_iat_call_raw(iat::LoadLibraryA);
                 emit_.add_smart(x64::Reg::RSP, 32);
                 return true;
             }
@@ -18339,7 +18410,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
                 }
                 emit_.sub_imm(x64::Reg::RSP, 32);
-                emit_iat_call_raw(pe::iat::GetModuleHandleA);
+                emit_iat_call_raw(iat::GetModuleHandleA);
                 emit_.add_smart(x64::Reg::RSP, 32);
                 return true;
             }
@@ -18437,7 +18508,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
                 emit_.pop(x64::Reg::RDX);
                 emit_.sub_imm(x64::Reg::RSP, 32);
-                emit_iat_call_raw(pe::iat::GetProcAddress);
+                emit_iat_call_raw(iat::GetProcAddress);
                 emit_.add_smart(x64::Reg::RSP, 32);
                 return true;
             }
@@ -19056,7 +19127,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         emit_.mov_load(x64::Reg::RCX, x64::Reg::R12, 0x28);
         emit_.mov_imm32(x64::Reg::RDX, -1);
-        emit_iat_call_raw(pe::iat::WaitForSingleObject);
+        emit_iat_call_raw(iat::WaitForSingleObject);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::R12, 0x30, x64::Reg::RAX);
         emit_jmp_rel32_to(worker_top);
@@ -19080,7 +19151,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.cmp_mem_imm(x64::Reg::R13, 0x20, 0);
         emit_.jcc_rel32_to(x64::Emitter::CC_E, worker_top);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::R13, 0x18);
-        emit_iat_call_raw(pe::iat::SetEvent);
+        emit_iat_call_raw(iat::SetEvent);
         emit_jmp_rel32_to(worker_top);
 
         // ---- __pfor_get_or_init_pool() -> RAX ----
@@ -19115,7 +19186,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // GetSystemInfo(&[rsp+48])
         emit_.lea(x64::Reg::RCX, x64::Reg::RSP, 48);
-        emit_iat_call_raw(pe::iat::GetSystemInfo);
+        emit_iat_call_raw(iat::GetSystemInfo);
         // mov eax, dword [rsp + 48 + 32]
         emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x44);
         emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x50);
@@ -19130,13 +19201,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov(x64::Reg::R13, x64::Reg::RAX); // R13 = ncores
 
         // HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY=8, (ncores + 1) * 64)
-        emit_iat_call_raw(pe::iat::GetProcessHeap);
+        emit_iat_call_raw(iat::GetProcessHeap);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
         emit_.mov_imm32(x64::Reg::RDX, 8);
         emit_.mov(x64::Reg::R8, x64::Reg::R13);
         emit_.inc(x64::Reg::R8);
         emit_.shl_imm(x64::Reg::R8, 6);
-        emit_iat_call_raw(pe::iat::HeapAlloc);
+        emit_iat_call_raw(iat::HeapAlloc);
         emit_.mov(x64::Reg::R12, x64::Reg::RAX); // R12 = pool_ptr
         emit_.mov_store(x64::Reg::R12, 0x00, x64::Reg::R13);
 
@@ -19148,7 +19219,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
         emit_.xor_(x64::Reg::R8, x64::Reg::R8);
         emit_.xor_(x64::Reg::R9, x64::Reg::R9);
-        emit_iat_call_raw(pe::iat::CreateEventA);
+        emit_iat_call_raw(iat::CreateEventA);
         emit_.mov_store(x64::Reg::R12, 0x18, x64::Reg::RAX);
 
         emit_.mov_imm32(x64::Reg::RBX, 1); // k = 1 .. ncores-1
@@ -19160,7 +19231,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RDX, x64::Reg::RDX);
         emit_.xor_(x64::Reg::R8, x64::Reg::R8);
         emit_.xor_(x64::Reg::R9, x64::Reg::R9);
-        emit_iat_call_raw(pe::iat::CreateEventA);
+        emit_iat_call_raw(iat::CreateEventA);
 
         // slot_k = pool + (k + 1) * 64 -> RCX
         emit_.mov(x64::Reg::RCX, x64::Reg::RBX);
@@ -19179,9 +19250,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 0x20, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 0x28, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateThread);
+        emit_iat_call_raw(iat::CreateThread);
         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
 
         emit_.inc(x64::Reg::RBX);
         emit_jmp_rel32_to(create_top);
@@ -19305,7 +19376,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         std::size_t no_wake = emit_.jcc_rel32(x64::Emitter::CC_E);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RDX, 0x28);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::SetEvent);
+        emit_iat_call_raw(iat::SetEvent);
         emit_.add_smart(x64::Reg::RSP, 32);
         emit_.patch_jump(no_wake);
 
@@ -19355,7 +19426,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RCX, 0x18);
         emit_.mov_imm32(x64::Reg::RDX, -1);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::WaitForSingleObject);
+        emit_iat_call_raw(iat::WaitForSingleObject);
         emit_.add_smart(x64::Reg::RSP, 32);
         emit_.patch_jump(wait_done1);
         emit_.patch_jump(wait_done2);
@@ -19381,7 +19452,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.sub_imm(x64::Reg::RSP, 48);
         emit_.mov(x64::Reg::RCX, x64::Reg::RSP);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::GetSystemInfo);
+        emit_iat_call_raw(iat::GetSystemInfo);
         emit_.add_smart(x64::Reg::RSP, 32);
         // mov eax, [rsp+0x20] ? read dwNumberOfProcessors
         emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x44);
@@ -19510,7 +19581,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_imm32(x64::Reg::RAX, 0);
         emit_.mov_store(x64::Reg::RSP, 32, x64::Reg::RAX);
         emit_.mov_store(x64::Reg::RSP, 40, x64::Reg::RAX);
-        emit_iat_call_raw(pe::iat::CreateThread);
+        emit_iat_call_raw(iat::CreateThread);
         emit_.add_smart(x64::Reg::RSP, 48);
 
         // store handle: hdl_arr[i] = rax
@@ -19540,7 +19611,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.mov_imm32(x64::Reg::R8, 1);  // bWaitAll = TRUE
         emit_.mov_imm32(x64::Reg::R9, -1); // INFINITE
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::WaitForMultipleObjects);
+        emit_iat_call_raw(iat::WaitForMultipleObjects);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         // CloseHandle loop
@@ -19558,7 +19629,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.add(x64::Reg::RDX, x64::Reg::RCX);
         emit_.mov_load(x64::Reg::RCX, x64::Reg::RDX, 0);
         emit_.sub_imm(x64::Reg::RSP, 32);
-        emit_iat_call_raw(pe::iat::CloseHandle);
+        emit_iat_call_raw(iat::CloseHandle);
         emit_.add_smart(x64::Reg::RSP, 32);
 
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, layout.idx_off);

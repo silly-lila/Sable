@@ -2,11 +2,171 @@
 
 module;
 
+#ifndef SABLE_BACKEND_WINDOWS
+#define SABLE_BACKEND_WINDOWS 1
+#endif
+#ifndef SABLE_BACKEND_LINUX
+#define SABLE_BACKEND_LINUX 1
+#endif
+#ifndef SABLE_BACKEND_UEFI
+#define SABLE_BACKEND_UEFI 1
+#endif
+#if !SABLE_BACKEND_WINDOWS && !SABLE_BACKEND_LINUX && !SABLE_BACKEND_UEFI
+#error "At least one Sable backend (SABLE_BACKEND_WINDOWS, SABLE_BACKEND_LINUX, SABLE_BACKEND_UEFI) must be enabled"
+#endif
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #undef min
 #undef max
+#else
+#include <cstdint>
+
+using BYTE = std::uint8_t;
+using WORD = std::uint16_t;
+using DWORD = std::uint32_t;
+using LONG = std::int32_t;
+using ULONGLONG = std::uint64_t;
+
+inline constexpr WORD  IMAGE_DOS_SIGNATURE = 0x5A4D;
+inline constexpr DWORD IMAGE_NT_SIGNATURE  = 0x00004550;
+inline constexpr WORD  IMAGE_FILE_MACHINE_AMD64 = 0x8664;
+inline constexpr WORD  IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002;
+inline constexpr WORD  IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020;
+inline constexpr WORD  IMAGE_FILE_DLL = 0x2000;
+inline constexpr WORD  IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x020B;
+inline constexpr WORD  IMAGE_SUBSYSTEM_WINDOWS_GUI = 2;
+inline constexpr WORD  IMAGE_SUBSYSTEM_WINDOWS_CUI = 3;
+inline constexpr WORD  IMAGE_SUBSYSTEM_EFI_APPLICATION = 10;
+inline constexpr WORD  IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040;
+inline constexpr WORD  IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100;
+inline constexpr DWORD IMAGE_NUMBEROF_DIRECTORY_ENTRIES = 16;
+inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_IMPORT = 1;
+inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_BASERELOC = 5;
+inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_IAT = 12;
+inline constexpr DWORD IMAGE_SCN_CNT_CODE = 0x00000020;
+inline constexpr DWORD IMAGE_SCN_CNT_INITIALIZED_DATA = 0x00000040;
+inline constexpr DWORD IMAGE_SCN_MEM_DISCARDABLE = 0x02000000;
+inline constexpr DWORD IMAGE_SCN_MEM_EXECUTE = 0x20000000;
+inline constexpr DWORD IMAGE_SCN_MEM_READ = 0x40000000;
+inline constexpr DWORD IMAGE_SCN_MEM_WRITE = 0x80000000;
+
+#pragma pack(push, 1)
+struct IMAGE_DOS_HEADER {
+    WORD e_magic;
+    WORD e_cblp;
+    WORD e_cp;
+    WORD e_crlc;
+    WORD e_cparhdr;
+    WORD e_minalloc;
+    WORD e_maxalloc;
+    WORD e_ss;
+    WORD e_sp;
+    WORD e_csum;
+    WORD e_ip;
+    WORD e_cs;
+    WORD e_lfarlc;
+    WORD e_ovno;
+    WORD e_res[4];
+    WORD e_oemid;
+    WORD e_oeminfo;
+    WORD e_res2[10];
+    LONG e_lfanew;
+};
+
+struct IMAGE_FILE_HEADER {
+    WORD  Machine;
+    WORD  NumberOfSections;
+    DWORD TimeDateStamp;
+    DWORD PointerToSymbolTable;
+    DWORD NumberOfSymbols;
+    WORD  SizeOfOptionalHeader;
+    WORD  Characteristics;
+};
+
+struct IMAGE_DATA_DIRECTORY {
+    DWORD VirtualAddress;
+    DWORD Size;
+};
+
+struct IMAGE_OPTIONAL_HEADER64 {
+    WORD  Magic;
+    BYTE  MajorLinkerVersion;
+    BYTE  MinorLinkerVersion;
+    DWORD SizeOfCode;
+    DWORD SizeOfInitializedData;
+    DWORD SizeOfUninitializedData;
+    DWORD AddressOfEntryPoint;
+    DWORD BaseOfCode;
+    ULONGLONG ImageBase;
+    DWORD SectionAlignment;
+    DWORD FileAlignment;
+    WORD  MajorOperatingSystemVersion;
+    WORD  MinorOperatingSystemVersion;
+    WORD  MajorImageVersion;
+    WORD  MinorImageVersion;
+    WORD  MajorSubsystemVersion;
+    WORD  MinorSubsystemVersion;
+    DWORD Win32VersionValue;
+    DWORD SizeOfImage;
+    DWORD SizeOfHeaders;
+    DWORD CheckSum;
+    WORD  Subsystem;
+    WORD  DllCharacteristics;
+    ULONGLONG SizeOfStackReserve;
+    ULONGLONG SizeOfStackCommit;
+    ULONGLONG SizeOfHeapReserve;
+    ULONGLONG SizeOfHeapCommit;
+    DWORD LoaderFlags;
+    DWORD NumberOfRvaAndSizes;
+    IMAGE_DATA_DIRECTORY DataDirectory[IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
+};
+
+struct IMAGE_SECTION_HEADER {
+    BYTE Name[8];
+    union {
+        DWORD PhysicalAddress;
+        DWORD VirtualSize;
+    } Misc;
+    DWORD VirtualAddress;
+    DWORD SizeOfRawData;
+    DWORD PointerToRawData;
+    DWORD PointerToRelocations;
+    DWORD PointerToLinenumbers;
+    WORD  NumberOfRelocations;
+    WORD  NumberOfLinenumbers;
+    DWORD Characteristics;
+};
+
+struct IMAGE_IMPORT_DESCRIPTOR {
+    union {
+        DWORD Characteristics;
+        DWORD OriginalFirstThunk;
+    };
+    DWORD TimeDateStamp;
+    DWORD ForwarderChain;
+    DWORD Name;
+    DWORD FirstThunk;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(IMAGE_DOS_HEADER) == 64);
+static_assert(sizeof(IMAGE_FILE_HEADER) == 20);
+static_assert(sizeof(IMAGE_OPTIONAL_HEADER64) == 240);
+static_assert(sizeof(IMAGE_SECTION_HEADER) == 40);
+static_assert(sizeof(IMAGE_IMPORT_DESCRIPTOR) == 20);
+#endif
+
+#ifndef IMAGE_SUBSYSTEM_EFI_APPLICATION
+#define IMAGE_SUBSYSTEM_EFI_APPLICATION 10
+#endif
+
 #include <cstring>
 #include <ctime>
 #include <cassert>
@@ -18,6 +178,7 @@ import sable.ast;
 import sable.types;
 import std;
 
+#if SABLE_BACKEND_WINDOWS
 export namespace sable::pe {
 
 // single source of truth for all imported functions
@@ -58,93 +219,12 @@ constexpr const char* iat_functions[] = {
 
 constexpr std::size_t iat_func_count = sizeof(iat_functions) / sizeof(iat_functions[0]);
 
-// each slot is 8 bytes (64-bit pointer)
-constexpr std::size_t iat_slot(std::size_t index) {
-    return index * 8;
-}
-
-// named indices so codegen reads clean
-namespace iat_idx {
-    constexpr std::size_t CreateThread          = 0;
-    constexpr std::size_t AllocConsole          = 1;
-    constexpr std::size_t SetConsoleTitleA      = 2;
-    constexpr std::size_t GetStdHandle          = 3;
-    constexpr std::size_t WriteConsoleA         = 4;
-    constexpr std::size_t Sleep                 = 5;
-    constexpr std::size_t GetTickCount64        = 6;
-    constexpr std::size_t GetProcessHeap        = 7;
-    constexpr std::size_t HeapAlloc             = 8;
-    constexpr std::size_t HeapFree              = 9;
-    constexpr std::size_t VirtualProtect        = 10;
-    constexpr std::size_t VirtualAlloc          = 11;
-    constexpr std::size_t VirtualFree           = 12;
-    constexpr std::size_t GetModuleHandleA      = 13;
-    constexpr std::size_t GetProcAddress        = 14;
-    constexpr std::size_t AddVectoredExceptionHandler = 15;
-    constexpr std::size_t RaiseException        = 16;
-    constexpr std::size_t ReadConsoleA           = 17;
-    constexpr std::size_t ExitProcess            = 18;
-    constexpr std::size_t SetConsoleMode         = 19;
-    constexpr std::size_t WaitForSingleObject    = 20;
-    constexpr std::size_t WaitForMultipleObjects = 21;
-    constexpr std::size_t GetSystemInfo          = 22;
-    constexpr std::size_t CloseHandle            = 23;
-    constexpr std::size_t CreateFileA            = 24;
-    constexpr std::size_t ReadFile               = 25;
-    constexpr std::size_t WriteFile              = 26;
-    constexpr std::size_t GetFileSize            = 27;
-    constexpr std::size_t LoadLibraryA           = 28;
-    constexpr std::size_t GetCurrentProcessId    = 29;
-    constexpr std::size_t CreateEventA           = 30;
-    constexpr std::size_t SetEvent               = 31;
-}
-
-// backward compat - old pe::iat::FuncName constants still work
-namespace iat {
-    constexpr std::size_t CreateThread          = iat_slot(iat_idx::CreateThread);
-    constexpr std::size_t AllocConsole          = iat_slot(iat_idx::AllocConsole);
-    constexpr std::size_t SetConsoleTitleA      = iat_slot(iat_idx::SetConsoleTitleA);
-    constexpr std::size_t GetStdHandle          = iat_slot(iat_idx::GetStdHandle);
-    constexpr std::size_t WriteConsoleA         = iat_slot(iat_idx::WriteConsoleA);
-    constexpr std::size_t Sleep                 = iat_slot(iat_idx::Sleep);
-    constexpr std::size_t GetTickCount64        = iat_slot(iat_idx::GetTickCount64);
-    constexpr std::size_t GetProcessHeap        = iat_slot(iat_idx::GetProcessHeap);
-    constexpr std::size_t HeapAlloc             = iat_slot(iat_idx::HeapAlloc);
-    constexpr std::size_t HeapFree              = iat_slot(iat_idx::HeapFree);
-    constexpr std::size_t VirtualProtect        = iat_slot(iat_idx::VirtualProtect);
-    constexpr std::size_t VirtualAlloc          = iat_slot(iat_idx::VirtualAlloc);
-    constexpr std::size_t VirtualFree           = iat_slot(iat_idx::VirtualFree);
-    constexpr std::size_t GetModuleHandleA      = iat_slot(iat_idx::GetModuleHandleA);
-    constexpr std::size_t GetProcAddress        = iat_slot(iat_idx::GetProcAddress);
-    constexpr std::size_t AddVectoredExceptionHandler = iat_slot(iat_idx::AddVectoredExceptionHandler);
-    constexpr std::size_t RaiseException        = iat_slot(iat_idx::RaiseException);
-    constexpr std::size_t ReadConsoleA           = iat_slot(iat_idx::ReadConsoleA);
-    constexpr std::size_t ExitProcess            = iat_slot(iat_idx::ExitProcess);
-    constexpr std::size_t SetConsoleMode         = iat_slot(iat_idx::SetConsoleMode);
-    constexpr std::size_t WaitForSingleObject    = iat_slot(iat_idx::WaitForSingleObject);
-    constexpr std::size_t WaitForMultipleObjects = iat_slot(iat_idx::WaitForMultipleObjects);
-    constexpr std::size_t GetSystemInfo          = iat_slot(iat_idx::GetSystemInfo);
-    constexpr std::size_t CloseHandle            = iat_slot(iat_idx::CloseHandle);
-    constexpr std::size_t CreateFileA            = iat_slot(iat_idx::CreateFileA);
-    constexpr std::size_t ReadFile               = iat_slot(iat_idx::ReadFile);
-    constexpr std::size_t WriteFile              = iat_slot(iat_idx::WriteFile);
-    constexpr std::size_t GetFileSize            = iat_slot(iat_idx::GetFileSize);
-    constexpr std::size_t LoadLibraryA           = iat_slot(iat_idx::LoadLibraryA);
-    constexpr std::size_t GetCurrentProcessId    = iat_slot(iat_idx::GetCurrentProcessId);
-    constexpr std::size_t CreateEventA           = iat_slot(iat_idx::CreateEventA);
-    constexpr std::size_t SetEvent               = iat_slot(iat_idx::SetEvent);
-}
-
-// named types for what used to be anonymous pairs
-struct IatFixup {
-    std::size_t patch_site;
-    std::size_t iat_offset;
-};
-
-struct LineMapEntry {
-    std::uint32_t code_offset;
-    std::uint32_t line;
-};
+// shared runtime table indices and fixup types live in sable.types
+using sable::iat_slot;
+namespace iat_idx = sable::iat_idx;
+namespace iat = sable::iat;
+using sable::IatFixup;
+using sable::LineMapEntry;
 
 // bundles all the args that generate() needs
 struct GenerateConfig {
@@ -2720,3 +2800,4 @@ private:
 };
 
 } // namespace sable::pe
+#endif // SABLE_BACKEND_WINDOWS
