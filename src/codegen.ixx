@@ -2803,24 +2803,60 @@ private:
     }
 
     // inline strlen: rcx = string ptr on entry, rax = length on exit
-    // clobbers rcx (walks past end of string)
+    // aligns to 16 bytes then scans 16 bytes/iter with sse2 pcmpeqb (page-safe)
     void emit_inline_strlen() {
         emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
-        std::size_t loop_top = emit_.buffer().pos();
+        // align rcx to 16-byte boundary before aligned sse2 loads
+        std::size_t align_loop = emit_.buffer().pos();
+        // test cl, 15
+        emit_.buffer().emit8(0xF6); emit_.buffer().emit8(0xC1); emit_.buffer().emit8(0x0F);
+        std::size_t aligned = emit_.jcc_rel32(x64::Emitter::CC_E);
         // cmp byte [rcx], 0
         emit_.buffer().emit8(0x80); emit_.buffer().emit8(0x39); emit_.buffer().emit8(0x00);
-        std::size_t done = emit_.jcc_rel32(x64::Emitter::CC_E);
-        // inc rcx, inc rax
-        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xC1);
-        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xC0);
-        emit_jmp_rel32_to(loop_top);
-        emit_.patch_jump(done);
+        std::size_t done_head = emit_.jcc_rel32(x64::Emitter::CC_E);
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xC1); // inc rcx
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xC0); // inc rax
+        emit_jmp_rel32_to(align_loop);
+
+        emit_.patch_jump(aligned);
+        emit_.push(x64::Reg::RDX);
+        // pxor xmm1, xmm1
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xEF); emit_.buffer().emit8(0xC9);
+        std::size_t vec_loop = emit_.buffer().pos();
+        // movdqa xmm0, [rcx]
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6F); emit_.buffer().emit8(0x01);
+        // pcmpeqb xmm0, xmm1
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x74); emit_.buffer().emit8(0xC1);
+        // pmovmskb edx, xmm0
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xD7); emit_.buffer().emit8(0xD0);
+        emit_.buffer().emit8(0x85); emit_.buffer().emit8(0xD2); // test edx, edx
+        std::size_t found = emit_.jcc_rel32(x64::Emitter::CC_NE);
+        emit_.add_smart(x64::Reg::RCX, 16);
+        emit_.add_smart(x64::Reg::RAX, 16);
+        emit_jmp_rel32_to(vec_loop);
+
+        emit_.patch_jump(found);
+        // bsf edx, edx (zero-extends into rdx)
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xBC); emit_.buffer().emit8(0xD2);
+        emit_.add(x64::Reg::RAX, x64::Reg::RDX);
+        emit_.pop(x64::Reg::RDX);
+        emit_.patch_jump(done_head);
     }
 
     // inline memcpy: rcx = src, rdx = dst, r8 = count
-    // copies r8 bytes from [rcx] to [rdx], advances rcx/rdx past the copied region
-    // clobbers rax, rcx, rdx, r8
+    // copies r8 bytes from [rcx] to [rdx] using 8-byte chunks + byte tail
     void emit_inline_memcpy() {
+        std::size_t qword_loop = emit_.buffer().pos();
+        emit_.cmp_imm(x64::Reg::R8, 8);
+        std::size_t tail = emit_.jcc_rel32(x64::Emitter::CC_B);
+        emit_.mov_load(x64::Reg::RAX, x64::Reg::RCX, 0);
+        emit_.mov_store(x64::Reg::RDX, 0, x64::Reg::RAX);
+        emit_.add_smart(x64::Reg::RCX, 8);
+        emit_.add_smart(x64::Reg::RDX, 8);
+        emit_.sub_imm(x64::Reg::R8, 8);
+        emit_jmp_rel32_to(qword_loop);
+
+        emit_.patch_jump(tail);
         std::size_t loop_top = emit_.buffer().pos();
         emit_.test(x64::Reg::R8, x64::Reg::R8);
         std::size_t done = emit_.jcc_rel32(x64::Emitter::CC_E);
