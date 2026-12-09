@@ -6722,7 +6722,8 @@ private:
                 [&](const ast::BinaryExpr& e) {
                     using Op = ast::BinaryExpr::Op;
                     if (e.op != Op::Add && e.op != Op::Sub && e.op != Op::Mul &&
-                        e.op != Op::BitAnd && e.op != Op::BitOr && e.op != Op::BitXor) return false;
+                        e.op != Op::BitAnd && e.op != Op::BitOr && e.op != Op::BitXor &&
+                        e.op != Op::Shl) return false;
                     return self(*e.lhs, loop_var, self) && self(*e.rhs, loop_var, self);
                 },
                 [&](const auto&) { return false; }
@@ -18996,6 +18997,22 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 return static_cast<vectorize::Value>(vloop.nodes.size() - 1);
             }
             if (auto* bin = std::get_if<ast::BinaryExpr>(&expr.kind)) {
+                if (bin->op == ast::BinaryExpr::Op::Shl) {
+                    if (auto* rlit = std::get_if<ast::LiteralExpr>(&bin->rhs->kind)) {
+                        std::int64_t sh = 0;
+                        if (try_get_i64_immediate(*rlit, sh) && sh >= 0 && sh < 64) {
+                            auto left = self(self, *bin->lhs, cur_var, depth);
+                            if (!left) return std::nullopt;
+                            vectorize::Node node;
+                            node.op = vectorize::Op::shl_imm;
+                            node.a = *left;
+                            node.bits = static_cast<std::uint64_t>(sh);
+                            vloop.nodes.push_back(node);
+                            return static_cast<vectorize::Value>(vloop.nodes.size() - 1);
+                        }
+                    }
+                    return std::nullopt;
+                }
                 auto left = self(self, *bin->lhs, cur_var, depth);
                 if (!left) return std::nullopt;
                 auto right = self(self, *bin->rhs, cur_var, depth);
