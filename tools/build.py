@@ -118,7 +118,7 @@ def main() -> int:
         *(["-O0", "-g", "-DOPUS_DEBUG"] if args.debug else ["-O3", "-DNDEBUG"]),
     ]
 
-    # Invalidate cache if compiler/flags changed
+    # invalidate cache if compiler/flags changed
     stamp_file = obj_dir / ".flags"
     stamp_val = f"{cxx}\n" + " ".join(common_flags)
     if not stamp_file.is_file() or stamp_file.read_text() != stamp_val:
@@ -129,7 +129,7 @@ def main() -> int:
 
     t0 = time.perf_counter()
 
-    # Step 1: std module
+    # step 1: std module
     std_pcm = pcm_dir / "std.pcm"
     std_obj = obj_dir / "std.o"
     if needs_rebuild(std_pcm, [std_cppm]):
@@ -142,7 +142,7 @@ def main() -> int:
                  "-ffunction-sections", "-fdata-sections",
                  "-c", str(std_pcm), "-o", str(std_obj)], "std.o")
 
-    # Module DAG grouped into parallel build layers
+    # module dag grouped into parallel build layers
     backend_layer: list[tuple[str, str, list[str]]] = []
     backend_deps: list[str] = []
     if win:

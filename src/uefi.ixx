@@ -1,4 +1,4 @@
-// uefi - freestanding UEFI (PE32+ EFI_APPLICATION) & legacy BIOS (16->32->64-bit MBR) generators
+// uefi - freestanding uefi (pe32+ efi_application) & legacy bios (16->32->64-bit mbr) generators
 
 module;
 
@@ -198,7 +198,7 @@ struct GenerateConfig {
     bool writable_text = false;
 };
 
-// Shared low-level emitter helpers for UEFI & BIOS freestanding backends
+// shared low-level emitter helpers for uefi & bios freestanding backends
 namespace detail {
     inline std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
     inline void pad_to(std::vector<std::uint8_t>& v, std::size_t s) { if (v.size() < s) v.resize(s, 0); }
@@ -249,22 +249,22 @@ namespace detail {
         emit32(code, static_cast<std::uint32_t>(rel));
     }
 
-    // Emit COM1 (0x3F8) single-byte output: expects byte in AL; clobbers DX, R10B
+    // emit com1 (0x3f8) single-byte output: expects byte in al; clobbers dx, r10b
     inline void emit_serial_putc_al(std::vector<std::uint8_t>& code) {
         emit8(code, 0x41); emit8(code, 0x88); emit8(code, 0xC2); // mov r10b, al
-        emit8(code, 0x66); emit8(code, 0xBA); emit16(code, 0x03FD); // mov dx, 0x3FD (LSR)
+        emit8(code, 0x66); emit8(code, 0xBA); emit16(code, 0x03FD); // mov dx, 0x3fd (lsr)
         std::size_t wait_tx = code.size();
         emit8(code, 0xEC); // in al, dx
-        emit8(code, 0xA8); emit8(code, 0x20); // test al, 0x20 (THRE)
+        emit8(code, 0xA8); emit8(code, 0x20); // test al, 0x20 (thre)
         emit8(code, 0x74);
         emit8(code, static_cast<std::uint8_t>(checked_rel8(
             static_cast<std::int64_t>(wait_tx) - static_cast<std::int64_t>(code.size() + 1), "serial wait")));
-        emit8(code, 0x66); emit8(code, 0xBA); emit16(code, 0x03F8); // mov dx, 0x3F8 (THR)
+        emit8(code, 0x66); emit8(code, 0xBA); emit16(code, 0x03F8); // mov dx, 0x3f8 (thr)
         emit8(code, 0x44); emit8(code, 0x88); emit8(code, 0xD0); // mov al, r10b
         emit8(code, 0xEE); // out dx, al
     }
 
-    // Emit COM1 (0x3F8) UART init (115200 8N1)
+    // emit com1 (0x3f8) uart init (115200 8n1)
     inline void emit_serial_init(std::vector<std::uint8_t>& code) {
         auto outb = [&](std::uint16_t port, std::uint8_t val) {
             emit8(code, 0x66); emit8(code, 0xBA); emit16(code, port); // mov dx, port
@@ -272,21 +272,21 @@ namespace detail {
             emit8(code, 0xEE); // out dx, al
         };
         outb(0x3F9, 0x00); // disable interrupts
-        outb(0x3FB, 0x80); // enable DLAB
+        outb(0x3FB, 0x80); // enable dlab
         outb(0x3F8, 0x01); // 115200 baud low
         outb(0x3F9, 0x00); // high
-        outb(0x3FB, 0x03); // 8N1
-        outb(0x3FA, 0xC7); // enable FIFO
-        outb(0x3FC, 0x0B); // RTS/DSR set
+        outb(0x3FB, 0x03); // 8n1
+        outb(0x3FA, 0xC7); // enable fifo
+        outb(0x3FC, 0x0B); // rts/dsr set
     }
 
-    // Emit freestanding print_hex(uint64_t rcx) calling print_offset
+    // emit freestanding print_hex(uint64_t rcx) calling print_offset
     inline void build_freestanding_print_hex(std::vector<std::uint8_t>& code, std::size_t print_offset) {
         emit8(code, 0x56); // push rsi
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x38); // sub rsp, 0x38 (shadow + 24 buf)
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xC8); // mov rax, rcx
-        emit8(code, 0xC6); emit8(code, 0x44); emit8(code, 0x24); emit8(code, 0x30); emit8(code, 0x00); // [rsp+0x30] = NUL
-        emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x74); emit8(code, 0x24); emit8(code, 0x2F); // lea rsi, [rsp+0x2F]
+        emit8(code, 0xC6); emit8(code, 0x44); emit8(code, 0x24); emit8(code, 0x30); emit8(code, 0x00); // [rsp+0x30] = nul
+        emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x74); emit8(code, 0x24); emit8(code, 0x2F); // lea rsi, [rsp+0x2f]
         emit8(code, 0xB9); emit32(code, 16);
         std::size_t loop = code.size();
         emit8(code, 0x89); emit8(code, 0xC2);
@@ -311,9 +311,7 @@ namespace detail {
     }
 }
 
-// ============================================================================
-// UEFI PE32+ APPLICATION GENERATOR (.efi)
-// ============================================================================
+// uefi pe32+ application generator (.efi)
 class UefiImageGenerator {
 public:
     static constexpr std::size_t FILE_ALIGN = 0x200;
@@ -332,9 +330,9 @@ public:
     static constexpr std::size_t RT_SHIMS_SIZE = 0x280;
 
     // .data layout:
-    // [0x000..0x0FF] 32 x 8-byte freestanding runtime pointers (populated RIP-relatively at EfiMain)
-    // [0x100] EFI_HANDLE ImageHandle
-    // [0x108] EFI_SYSTEM_TABLE* SystemTable
+    // [0x000..0x0ff] 32 x 8-byte freestanding runtime pointers (populated rip-relatively at efimain)
+    // [0x100] efi_handle imagehandle
+    // [0x108] efi_system_table* systemtable
     static constexpr std::size_t DATA_IMAGE_HANDLE_OFF = 0x100;
     static constexpr std::size_t DATA_SYSTEM_TABLE_OFF = 0x108;
     static constexpr std::size_t DATA_RAW_SIZE = 0x200;
@@ -361,7 +359,7 @@ public:
         std::size_t data_rva = TEXT_RVA + text_pages * SECT_ALIGN;
         std::size_t reloc_rva = data_rva + SECT_ALIGN;
 
-        // Patch IAT fixups in user_code -> RIP-relative into .data[iat_offset]
+        // patch iat fixups in user_code -> rip-relative into .data[iat_offset]
         for (const auto& fixup : cfg.iat_fixups) {
             if (fixup.patch_site + 4 > user_code.size()) {
                 throw std::logic_error("UEFI IAT fixup extends past user code");
@@ -455,9 +453,9 @@ public:
         detail::pad_to(efi, HEADER_SIZE);
         efi.insert(efi.end(), text.begin(), text.end());
         detail::pad_to(efi, HEADER_SIZE + text_file_sz);
-        // .data (zeroed; populated RIP-relatively at EfiMain)
+        // .data (zeroed; populated rip-relatively at efimain)
         detail::pad_to(efi, HEADER_SIZE + text_file_sz + data_file_sz);
-        // .reloc (empty base reloc block since all code/table refs are RIP-relative)
+        // .reloc (empty base reloc block since all code/table refs are rip-relative)
         detail::emit32(efi, static_cast<std::uint32_t>(TEXT_RVA));
         detail::emit32(efi, 8);
         detail::pad_to(efi, HEADER_SIZE + text_file_sz + data_file_sz + reloc_file_sz);
@@ -489,7 +487,7 @@ public:
 
 private:
     static void emit_rip_store_qword(std::vector<std::uint8_t>& code, std::size_t dst_rva, std::uint8_t reg_code) {
-        // mov [rip + disp32], reg (REX.W 89 ModRM)
+        // mov [rip + disp32], reg (rex.w 89 modrm)
         std::size_t rip = TEXT_RVA + code.size() + 7;
         std::int32_t disp = detail::checked_rel32(
             static_cast<std::int64_t>(dst_rva) - static_cast<std::int64_t>(rip), "UEFI rip store");
@@ -524,25 +522,25 @@ private:
         std::vector<std::uint8_t> code;
         std::size_t user_code_offset = layout.startup_code_size;
 
-        // === EfiMain(EFI_HANDLE ImageHandle [rcx], EFI_SYSTEM_TABLE* SystemTable [rdx]) ===
-        // Reserve space at 0..ENTRY_SIZE; we emit EfiMain after we know shim offsets, so jump to init or patch!
-        // Even cleaner: reserve ENTRY_SIZE, emit print/hex/shims first? No, we know exact offset of init_table helper!
-        // Put init_table helper inside rt_shims_offset!
+        // efimain(efi_handle imagehandle [rcx], efi_system_table* systemtable [rdx])
+        // reserve space at 0..entry_size; we emit efimain after we know shim offsets, so jump to init or patch!
+        // even cleaner: reserve entry_size, emit print/hex/shims first? no, we know exact offset of init_table helper!
+        // put init_table helper inside rt_shims_offset!
         detail::emit8(code, 0x55);                                                 // push rbp
         detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0xE5); // mov rbp, rsp
         detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x20); // sub rsp, 0x20
 
-        // Save ImageHandle (rcx) and SystemTable (rdx) in .data
+        // save imagehandle (rcx) and systemtable (rdx) in .data
         emit_rip_store_qword(code, data_rva + DATA_IMAGE_HANDLE_OFF, 1); // rcx
         emit_rip_store_qword(code, data_rva + DATA_SYSTEM_TABLE_OFF, 2); // rdx
 
-        // Call rt_init (at layout.rt_shims_offset) to init COM1 + populate .data runtime pointer table
+        // call rt_init (at layout.rt_shims_offset) to init com1 + populate .data runtime pointer table
         detail::emit_call_local(code, layout.rt_shims_offset, "UEFI rt_init call");
 
-        // Call user main()
+        // call user main()
         detail::emit_call_local(code, user_code_offset + main_offset, "UEFI main call");
 
-        // Return EFI_SUCCESS (0)
+        // return efi_success (0)
         detail::emit8(code, 0x31); detail::emit8(code, 0xC0); // xor eax, eax
         detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xC4); detail::emit8(code, 0x20);
         detail::emit8(code, 0x5D);
@@ -553,17 +551,17 @@ private:
         }
         while (code.size() < PRINT_OFFSET) detail::emit8(code, 0xCC);
 
-        // === print_impl(const char* rcx): outputs to COM1 serial AND SystemTable->ConOut->OutputString ===
+        // print_impl(const char* rcx): outputs to com1 serial and systemtable->conout->outputstring
         std::size_t print_start = code.size();
         {
             detail::emit8(code, 0x53); // push rbx (str ptr)
-            detail::emit8(code, 0x56); // push rsi (ConOut*)
+            detail::emit8(code, 0x56); // push rsi (conout*)
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x38); // shadow + 8-byte utf16 buf at [rsp+0x28]
             detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0xCB); // rbx = rcx
             detail::emit8(code, 0x48); detail::emit8(code, 0x85); detail::emit8(code, 0xDB);
             detail::emit8(code, 0x0F); detail::emit8(code, 0x84); std::size_t jz_done = code.size(); detail::emit32(code, 0);
 
-            // Load ConOut* = SystemTable->ConOut ([SystemTable + 0x40]) into rsi
+            // load conout* = systemtable->conout ([systemtable + 0x40]) into rsi
             emit_rip_load_rax(code, data_rva + DATA_SYSTEM_TABLE_OFF);
             detail::emit8(code, 0x31); detail::emit8(code, 0xF6); // xor esi, esi
             detail::emit8(code, 0x48); detail::emit8(code, 0x85); detail::emit8(code, 0xC0);
@@ -575,12 +573,12 @@ private:
             detail::emit8(code, 0x84); detail::emit8(code, 0xC0); // test al, al
             detail::emit8(code, 0x74); std::size_t jz_end = code.size(); detail::emit8(code, 0);
 
-            // If ConOut != NULL: emit via ConOut->OutputString (which drives both GOP & serial in OVMF).
-            // Otherwise (headless / post-ExitBootServices): fall back to raw COM1 serial.
+            // if conout != null: emit via conout->outputstring (which drives both gop & serial in ovmf).
+            // otherwise (headless / post-exitbootservices): fall back to raw com1 serial.
             detail::emit8(code, 0x48); detail::emit8(code, 0x85); detail::emit8(code, 0xF6);
             detail::emit8(code, 0x74); std::size_t use_serial = code.size(); detail::emit8(code, 0);
 
-            // ConOut path: if '\n', send '\r' first
+            // conout path: if '\n', send '\r' first
             detail::emit8(code, 0x3C); detail::emit8(code, '\n');
             detail::emit8(code, 0x75); std::size_t con_not_nl = code.size(); detail::emit8(code, 0);
             detail::emit8(code, 0xC7); detail::emit8(code, 0x44); detail::emit8(code, 0x24); detail::emit8(code, 0x28); detail::emit32(code, 0x0000000D);
@@ -595,7 +593,7 @@ private:
             detail::emit8(code, 0xFF); detail::emit8(code, 0x56); detail::emit8(code, 0x08);
             detail::emit8(code, 0xEB); std::size_t done_char = code.size(); detail::emit8(code, 0);
 
-            // Serial fallback path (ConOut == NULL)
+            // serial fallback path (conout == null)
             detail::patch8(code, use_serial, "use serial");
             detail::emit8(code, 0x3C); detail::emit8(code, '\n');
             detail::emit8(code, 0x75); std::size_t ser_not_nl = code.size(); detail::emit8(code, 0);
@@ -638,78 +636,78 @@ private:
         detail::emit8(code, 0xFA); detail::emit8(code, 0xF4); detail::emit8(code, 0xEB); detail::emit8(code, 0xFC);
         while (code.size() < layout.rt_shims_offset) detail::emit8(code, 0xCC);
 
-        // === UEFI Runtime Shims & Table Init ===
-        // Jump over shims? No: rt_init is at layout.rt_shims_offset, and we jump over the 6 tiny shims or place rt_init first!
-        // Place a 5-byte jmp to rt_init body after the shims, OR emit shims after rt_init with forward-patched lea!
-        // Even cleaner: jump over the shims at rt_shims_offset -> rt_init is right after shims!
+        // uefi runtime shims & table init
+        // jump over shims? no: rt_init is at layout.rt_shims_offset, and we jump over the 6 tiny shims or place rt_init first!
+        // place a 5-byte jmp to rt_init body after the shims, or emit shims after rt_init with forward-patched lea!
+        // even cleaner: jump over the shims at rt_shims_offset -> rt_init is right after shims!
         detail::emit8(code, 0xE9); std::size_t jmp_to_init = code.size(); detail::emit32(code, 0);
 
         // shim_ret0
         std::size_t off_ret0 = code.size();
         detail::emit8(code, 0x31); detail::emit8(code, 0xC0); detail::emit8(code, 0xC3);
 
-        // shim_ret1 (GetProcessHeap, etc.)
+        // shim_ret1 (getprocessheap, etc.)
         std::size_t off_ret1 = code.size();
         detail::emit8(code, 0xB8); detail::emit32(code, 1); detail::emit8(code, 0xC3);
 
-        // shim_heap_alloc(rcx=heap, rdx=flags, r8=size) -> BootServices->AllocatePool(EfiLoaderData=2, size, &out)
+        // shim_heap_alloc(rcx=heap, rdx=flags, r8=size) -> bootservices->allocatepool(efiloaderdata=2, size, &out)
         std::size_t off_alloc = code.size();
         {
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x38); // shadow + [rsp+0x28]=out
             detail::emit8(code, 0x48); detail::emit8(code, 0xC7); detail::emit8(code, 0x44); detail::emit8(code, 0x24); detail::emit8(code, 0x28); detail::emit32(code, 0);
             emit_rip_load_rax(code, data_rva + DATA_SYSTEM_TABLE_OFF);
-            detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x40); detail::emit8(code, 0x60); // rax = BootServices
-            detail::emit8(code, 0xB9); detail::emit32(code, 2); // rcx = EfiLoaderData (2)
+            detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x40); detail::emit8(code, 0x60); // rax = bootservices
+            detail::emit8(code, 0xB9); detail::emit32(code, 2); // rcx = efiloaderdata (2)
             detail::emit8(code, 0x4C); detail::emit8(code, 0x89); detail::emit8(code, 0xC2); // rdx = size (r8)
             detail::emit8(code, 0x4C); detail::emit8(code, 0x8D); detail::emit8(code, 0x44); detail::emit8(code, 0x24); detail::emit8(code, 0x28); // r8 = &out
-            detail::emit8(code, 0xFF); detail::emit8(code, 0x50); detail::emit8(code, 0x40); // call [rax+0x40] (AllocatePool)
+            detail::emit8(code, 0xFF); detail::emit8(code, 0x50); detail::emit8(code, 0x40); // call [rax+0x40] (allocatepool)
             detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x44); detail::emit8(code, 0x24); detail::emit8(code, 0x28); // rax = out
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xC4); detail::emit8(code, 0x38);
             detail::emit8(code, 0xC3);
         }
 
-        // shim_heap_free(rcx=heap, rdx=flags, r8=ptr) -> BootServices->FreePool(ptr)
+        // shim_heap_free(rcx=heap, rdx=flags, r8=ptr) -> bootservices->freepool(ptr)
         std::size_t off_free = code.size();
         {
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x28);
             emit_rip_load_rax(code, data_rva + DATA_SYSTEM_TABLE_OFF);
             detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x40); detail::emit8(code, 0x60);
             detail::emit8(code, 0x4C); detail::emit8(code, 0x89); detail::emit8(code, 0xC1); // rcx = ptr (r8)
-            detail::emit8(code, 0xFF); detail::emit8(code, 0x50); detail::emit8(code, 0x48); // call [rax+0x48] (FreePool)
+            detail::emit8(code, 0xFF); detail::emit8(code, 0x50); detail::emit8(code, 0x48); // call [rax+0x48] (freepool)
             detail::emit8(code, 0xB8); detail::emit32(code, 1);
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xC4); detail::emit8(code, 0x28);
             detail::emit8(code, 0xC3);
         }
 
-        // shim_sleep(rcx=ms) -> BootServices->Stall(ms * 1000)
+        // shim_sleep(rcx=ms) -> bootservices->stall(ms * 1000)
         std::size_t off_sleep = code.size();
         {
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x28);
             emit_rip_load_rax(code, data_rva + DATA_SYSTEM_TABLE_OFF);
             detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x40); detail::emit8(code, 0x60);
             detail::emit8(code, 0x48); detail::emit8(code, 0x69); detail::emit8(code, 0xC9); detail::emit32(code, 1000); // rcx *= 1000
-            detail::emit8(code, 0xFF); detail::emit8(code, 0x90); detail::emit32(code, 0xF8); // call [rax+0xF8] (Stall)
+            detail::emit8(code, 0xFF); detail::emit8(code, 0x90); detail::emit32(code, 0xF8); // call [rax+0xf8] (stall)
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xC4); detail::emit8(code, 0x28);
             detail::emit8(code, 0xC3);
         }
 
-        // shim_exit(rcx=code) -> BootServices->Exit(ImageHandle, code, 0, NULL)
+        // shim_exit(rcx=code) -> bootservices->exit(imagehandle, code, 0, null)
         std::size_t off_exit = code.size();
         {
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x28);
             detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0xCA); // rdx = code
             emit_rip_load_rax(code, data_rva + DATA_IMAGE_HANDLE_OFF);
-            detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0xC1); // rcx = ImageHandle
+            detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0xC1); // rcx = imagehandle
             emit_rip_load_rax(code, data_rva + DATA_SYSTEM_TABLE_OFF);
             detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x40); detail::emit8(code, 0x60);
             detail::emit8(code, 0x45); detail::emit8(code, 0x31); detail::emit8(code, 0xC0); // r8 = 0
-            detail::emit8(code, 0x45); detail::emit8(code, 0x31); detail::emit8(code, 0xC9); // r9 = NULL
-            detail::emit8(code, 0xFF); detail::emit8(code, 0x90); detail::emit32(code, 0xD8); // call [rax+0xD8] (Exit)
+            detail::emit8(code, 0x45); detail::emit8(code, 0x31); detail::emit8(code, 0xC9); // r9 = null
+            detail::emit8(code, 0xFF); detail::emit8(code, 0x90); detail::emit32(code, 0xD8); // call [rax+0xd8] (exit)
             detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xC4); detail::emit8(code, 0x28);
             detail::emit8(code, 0xC3);
         }
 
-        // Patch jmp_to_init -> rt_init body
+        // patch jmp_to_init -> rt_init body
         {
             std::int32_t rel = detail::checked_rel32(
                 static_cast<std::int64_t>(code.size()) - static_cast<std::int64_t>(jmp_to_init + 4), "UEFI rt_init jmp");
@@ -719,9 +717,9 @@ private:
             code[jmp_to_init + 3] = static_cast<std::uint8_t>((rel >> 24) & 0xFF);
         }
 
-        // rt_init: init COM1 serial & fill all 32 slots in .data[0..0xFF] via RIP-relative LEA
+        // rt_init: init com1 serial & fill all 32 slots in .data[0..0xff] via rip-relative lea
         detail::emit_serial_init(code);
-        // Fill all 32 entries with ret0 first via loop
+        // fill all 32 entries with ret0 first via loop
         emit_rip_lea_rax(code, TEXT_RVA + off_ret0);
         // rdx = &data[0]
         {
@@ -763,14 +761,12 @@ private:
     }
 };
 
-// ============================================================================
-// LEGACY BIOS BOOTABLE IMAGE GENERATOR (.bin, 16-bit MBR -> 32-bit -> 64-bit)
-// ============================================================================
+// legacy bios bootable image generator (.bin, 16-bit mbr -> 32-bit -> 64-bit)
 class BiosImageGenerator {
 public:
     static constexpr std::size_t SECTOR_SIZE = 512;
     static constexpr std::uint32_t MBR_LOAD_ADDR = 0x7C00;
-    static constexpr std::uint32_t STAGE2_LOAD_ADDR = 0x7E00; // right after 512-byte MBR
+    static constexpr std::uint32_t STAGE2_LOAD_ADDR = 0x7E00; // right after 512-byte mbr
 
     static constexpr std::size_t ENTRY_SIZE = startup_layout::UEFI_ENTRY_SIZE;
     static constexpr std::size_t PRINT_OFFSET = startup_layout::UEFI_PRINT_OFFSET;
@@ -799,11 +795,11 @@ public:
         auto layout = compute_layout(cfg.healing_mode != ast::HealingMode::Off);
         std::size_t user_code_offset = layout.startup_code_size;
 
-        // Place .data right after stage2 code (16-byte aligned)
+        // place .data right after stage2 code (16-byte aligned)
         std::size_t stage2_code_end = detail::align_up(user_code_offset + user_code.size(), 16);
         std::size_t data_off = stage2_code_end; // offset within stage2
 
-        // Patch IAT fixups in user_code -> RIP-relative into data_off + iat_offset
+        // patch iat fixups in user_code -> rip-relative into data_off + iat_offset
         for (const auto& fixup : cfg.iat_fixups) {
             if (fixup.patch_site + 4 > user_code.size()) {
                 throw std::logic_error("BIOS IAT fixup extends past user code");
@@ -820,7 +816,7 @@ public:
         }
 
         auto stage2 = build_stage2(user_code, cfg.main_offset, data_off, layout);
-        // Append .data (256-byte runtime table + 16-byte heap cursor + 16-byte VGA cursor)
+        // append .data (256-byte runtime table + 16-byte heap cursor + 16-byte vga cursor)
         std::size_t stage2_total = detail::align_up(data_off + 0x140, SECTOR_SIZE);
         detail::pad_to(stage2, stage2_total);
 
@@ -850,7 +846,7 @@ public:
     }
 
 private:
-    // 512-byte 16-bit Real Mode -> 32-bit Protected Mode -> 64-bit Long Mode MBR bootloader
+    // 512-byte 16-bit real mode -> 32-bit protected mode -> 64-bit long mode mbr bootloader
     static std::vector<std::uint8_t> build_mbr(std::uint16_t stage2_sectors) {
         std::vector<std::uint8_t> b;
         b.reserve(SECTOR_SIZE);
@@ -858,107 +854,107 @@ private:
         auto e16 = [&](std::uint16_t v) { detail::emit16(b, v); };
         auto e32 = [&](std::uint32_t v) { detail::emit32(b, v); };
 
-        // 16-bit real mode entry at 0x7C00:
+        // 16-bit real mode entry at 0x7c00:
         e8(0xFA);                         // cli
         e8(0x31); e8(0xC0);               // xor ax, ax
         e8(0x8E); e8(0xD8);               // mov ds, ax
         e8(0x8E); e8(0xC0);               // mov es, ax
         e8(0x8E); e8(0xD0);               // mov ss, ax
-        e8(0xBC); e16(0x7C00);            // mov sp, 0x7C00
+        e8(0xBC); e16(0x7C00);            // mov sp, 0x7c00
 
-        // Load stage2 sectors using BIOS INT 13h AH=42h (LBA Extended Read) with DAP at dap_addr
-        // Fallback: works on all QEMU/modern BIOS disks (HDD/FDD/USB)
+        // load stage2 sectors using bios int 13h ah=42h (lba extended read) with dap at dap_addr
+        // fallback: works on all qemu/modern bios disks (hdd/fdd/usb)
         // mov ah, 0x42; mov si, dap_addr; int 0x13
         e8(0xB4); e8(0x42);               // mov ah, 0x42
         e8(0xBE); std::size_t dap_ref = b.size(); e16(0); // mov si, dap_addr
         e8(0xCD); e8(0x13);               // int 0x13
         e8(0x73); std::size_t jnc_lba_ok = b.size(); e8(0); // jnc lba_ok
-        // Fallback to CHS INT 13h AH=02h (for floppy images where AH=42h isn't supported)
+        // fallback to chs int 13h ah=02h (for floppy images where ah=42h isn't supported)
         e8(0xB4); e8(0x02);               // mov ah, 0x02
         e8(0xB0); e8(static_cast<std::uint8_t>(stage2_sectors)); // mov al, count
         e8(0xB5); e8(0x00);               // mov ch, 0 (cyl 0)
         e8(0xB1); e8(0x02);               // mov cl, 2 (sector 2)
         e8(0xB6); e8(0x00);               // mov dh, 0 (head 0)
-        e8(0xBB); e16(0x7E00);            // mov bx, 0x7E00
+        e8(0xBB); e16(0x7E00);            // mov bx, 0x7e00
         e8(0xCD); e8(0x13);               // int 0x13
         b[jnc_lba_ok] = static_cast<std::uint8_t>(b.size() - (jnc_lba_ok + 1));
 
-        // Enable Fast A20 (port 0x92)
+        // enable fast a20 (port 0x92)
         e8(0xE4); e8(0x92);               // in al, 0x92
         e8(0x0C); e8(0x02);               // or al, 2
         e8(0xE6); e8(0x92);               // out 0x92, al
 
-        // Zero 3 pages at 0x1000..0x3FFF (PML4=0x1000, PDPT=0x2000, PD=0x3000)
+        // zero 3 pages at 0x1000..0x3fff (pml4=0x1000, pdpt=0x2000, pd=0x3000)
         e8(0xBF); e16(0x1000);            // mov di, 0x1000
-        e8(0xB9); e16(0x1800);            // mov cx, 0x1800 (6144 words = 12KB)
+        e8(0xB9); e16(0x1800);            // mov cx, 0x1800 (6144 words = 12kb)
         e8(0x31); e8(0xC0);               // xor ax, ax
         e8(0xF3); e8(0xAB);               // rep stosw
 
-        // PML4[0] = 0x2003 (Present | RW)
+        // pml4[0] = 0x2003 (present | rw)
         e8(0xC7); e8(0x06); e16(0x1000); e16(0x2003);
-        // PDPT[0] = 0x3003 (Present | RW)
+        // pdpt[0] = 0x3003 (present | rw)
         e8(0xC7); e8(0x06); e16(0x2000); e16(0x3003);
-        // Fill PD[0..511] with 2MB identity huge pages (0x00000083 + i * 0x200000) -> 1 GiB
+        // fill pd[0..511] with 2mb identity huge pages (0x00000083 + i * 0x200000) -> 1 gib
         e8(0xBF); e16(0x3000);            // mov di, 0x3000
-        e8(0x66); e8(0xB8); e32(0x00000083); // mov eax, 0x83 (P|RW|PS)
+        e8(0x66); e8(0xB8); e32(0x00000083); // mov eax, 0x83 (p|rw|ps)
         e8(0xB9); e16(512);               // mov cx, 512
         std::size_t pd_loop = b.size();
         e8(0x66); e8(0x89); e8(0x05);     // mov [di], eax
-        e8(0x66); e8(0x05); e32(0x00200000); // add eax, 2MB
+        e8(0x66); e8(0x05); e32(0x00200000); // add eax, 2mb
         e8(0x83); e8(0xC7); e8(0x08);     // add di, 8
         e8(0xE2); e8(static_cast<std::uint8_t>(static_cast<int>(pd_loop) - static_cast<int>(b.size() + 1))); // loop pd_loop
 
-        // Enable PAE (CR4.PAE = 1<<5)
+        // enable pae (cr4.pae = 1<<5)
         e8(0x0F); e8(0x20); e8(0xE0);     // mov eax, cr4
         e8(0x66); e8(0x83); e8(0xC8); e8(0x20); // or eax, 0x20
         e8(0x0F); e8(0x22); e8(0xE0);     // mov cr4, eax
 
-        // Load CR3 = 0x1000
+        // load cr3 = 0x1000
         e8(0x66); e8(0xB8); e32(0x1000);  // mov eax, 0x1000
         e8(0x0F); e8(0x22); e8(0xD8);     // mov cr3, eax
 
-        // Enable Long Mode in IA32_EFER (MSR 0xC0000080, bit 8 = LME)
-        e8(0x66); e8(0xB9); e32(0xC0000080); // mov ecx, 0xC0000080
+        // enable long mode in ia32_efer (msr 0xc0000080, bit 8 = lme)
+        e8(0x66); e8(0xB9); e32(0xC0000080); // mov ecx, 0xc0000080
         e8(0x0F); e8(0x32);               // rdmsr
         e8(0x66); e8(0x0D); e32(0x00000100); // or eax, 0x100
         e8(0x0F); e8(0x30);               // wrmsr
 
-        // Load GDT
+        // load gdt
         e8(0x0F); e8(0x01); e8(0x16); std::size_t gdtr_ref = b.size(); e16(0); // lgdt [gdtr]
 
-        // Enable Protected Mode + Paging simultaneously (CR0 |= PE | PG = 0x80000001)
+        // enable protected mode + paging simultaneously (cr0 |= pe | pg = 0x80000001)
         e8(0x0F); e8(0x20); e8(0xC0);     // mov eax, cr0
         e8(0x66); e8(0x0D); e32(0x80000001); // or eax, 0x80000001
         e8(0x0F); e8(0x22); e8(0xC0);     // mov cr0, eax
 
-        // Far jump directly into 64-bit Long Mode at selector 0x08 : 0x7E00!
-        // EA <off16> <sel16>
+        // far jump directly into 64-bit long mode at selector 0x08 : 0x7e00!
+        // ea <off16> <sel16>
         e8(0xEA); e16(0x7E00); e16(0x0008);
 
-        // Align to 8 bytes for GDT & DAP
+        // align to 8 bytes for gdt & dap
         while (b.size() % 8 != 0) e8(0x00);
 
-        // GDT (3 entries: 0x00 null, 0x08 64-bit code, 0x10 data)
+        // gdt (3 entries: 0x00 null, 0x08 64-bit code, 0x10 data)
         std::size_t gdt_off = b.size();
         e32(0x00000000); e32(0x00000000); // 0x00: null
-        e32(0x00000000); e32(0x00209A00); // 0x08: 64-bit code (L=1, P=1, DPL=0, S=1, Type=0xA)
-        e32(0x00000000); e32(0x00009200); // 0x10: data (P=1, S=1, Type=0x2)
+        e32(0x00000000); e32(0x00209A00); // 0x08: 64-bit code (l=1, p=1, dpl=0, s=1, type=0xa)
+        e32(0x00000000); e32(0x00009200); // 0x10: data (p=1, s=1, type=0x2)
 
         std::size_t gdtr_off = b.size();
         e16(23);                          // limit = 3*8 - 1
         e32(MBR_LOAD_ADDR + static_cast<std::uint32_t>(gdt_off)); // base
 
-        // Patch gdtr_ref
+        // patch gdtr_ref
         std::uint16_t gdtr_addr = static_cast<std::uint16_t>(MBR_LOAD_ADDR + gdtr_off);
         b[gdtr_ref + 0] = static_cast<std::uint8_t>(gdtr_addr & 0xFF);
         b[gdtr_ref + 1] = static_cast<std::uint8_t>((gdtr_addr >> 8) & 0xFF);
 
-        // Disk Address Packet (16 bytes) for INT 13h AH=42h
+        // disk address packet (16 bytes) for int 13h ah=42h
         std::size_t dap_off = b.size();
         e8(16); e8(0);                    // size=16, reserved=0
         e16(stage2_sectors);              // number of sectors to read
-        e16(0x7E00); e16(0x0000);         // dest buffer 0000:7E00
-        e32(1); e32(0);                   // starting LBA = 1 (sector right after MBR)
+        e16(0x7E00); e16(0x0000);         // dest buffer 0000:7e00
+        e32(1); e32(0);                   // starting lba = 1 (sector right after mbr)
 
         std::uint16_t dap_addr = static_cast<std::uint16_t>(MBR_LOAD_ADDR + dap_off);
         b[dap_ref + 0] = static_cast<std::uint8_t>(dap_addr & 0xFF);
@@ -972,7 +968,7 @@ private:
         return b;
     }
 
-    // 64-bit Long Mode stage2 at physical 0x7E00
+    // 64-bit long mode stage2 at physical 0x7e00
     std::vector<std::uint8_t> build_stage2(
         const std::vector<std::uint8_t>& user_code,
         std::size_t main_offset,
@@ -984,8 +980,8 @@ private:
         std::size_t heap_cur_off = data_off + 0x100;
         std::size_t vga_pos_off = data_off + 0x108;
 
-        // === 64-bit entry at 0x7E00 (offset 0) ===
-        // Reload data segments (0x10) and set 64-bit stack at 0x90000
+        // 64-bit entry at 0x7e00 (offset 0)
+        // reload data segments (0x10) and set 64-bit stack at 0x90000
         detail::emit8(code, 0x66); detail::emit8(code, 0xB8); detail::emit16(code, 0x0010); // mov ax, 0x10
         detail::emit8(code, 0x8E); detail::emit8(code, 0xD8); // mov ds, ax
         detail::emit8(code, 0x8E); detail::emit8(code, 0xC0); // mov es, ax
@@ -993,18 +989,18 @@ private:
         detail::emit8(code, 0x48); detail::emit8(code, 0xC7); detail::emit8(code, 0xC4); detail::emit32(code, 0x90000); // mov rsp, 0x90000
         detail::emit8(code, 0x48); detail::emit8(code, 0x83); detail::emit8(code, 0xEC); detail::emit8(code, 0x20); // shadow space
 
-        // Init COM1 + runtime pointer table + bump heap
+        // init com1 + runtime pointer table + bump heap
         detail::emit_call_local(code, layout.rt_shims_offset, "BIOS rt_init");
 
-        // Call user main()
+        // call user main()
         detail::emit_call_local(code, user_code_offset + main_offset, "BIOS main");
 
-        // Clean halt (also pulse QEMU ACPI/shutdown & isa-debug-exit ports if present)
-        // out 0x604, 0x2000 (QEMU ACPI poweroff)
+        // clean halt (also pulse qemu acpi/shutdown & isa-debug-exit ports if present)
+        // out 0x604, 0x2000 (qemu acpi poweroff)
         detail::emit8(code, 0x66); detail::emit8(code, 0xBA); detail::emit16(code, 0x0604);
         detail::emit8(code, 0x66); detail::emit8(code, 0xB8); detail::emit16(code, 0x2000);
         detail::emit8(code, 0x66); detail::emit8(code, 0xEF); // out dx, ax
-        // Halt loop
+        // halt loop
         detail::emit8(code, 0xFA); // cli
         detail::emit8(code, 0xF4); // hlt
         detail::emit8(code, 0xEB); detail::emit8(code, 0xFC); // jmp $-2
@@ -1012,7 +1008,7 @@ private:
         if (code.size() > ENTRY_SIZE) throw std::overflow_error("BIOS 64-bit entry overflow");
         while (code.size() < PRINT_OFFSET) detail::emit8(code, 0xCC);
 
-        // === print_impl(const char* rcx): writes to COM1 (0x3F8) AND VGA text buffer (0xB8000) ===
+        // print_impl(const char* rcx): writes to com1 (0x3f8) and vga text buffer (0xb8000)
         std::size_t print_start = code.size();
         {
             detail::emit8(code, 0x53); // push rbx
@@ -1025,7 +1021,7 @@ private:
             detail::emit8(code, 0x84); detail::emit8(code, 0xC0);
             detail::emit8(code, 0x74); std::size_t jz_end = code.size(); detail::emit8(code, 0);
 
-            // If '\n', send '\r' first to COM1
+            // if '\n', send '\r' first to com1
             detail::emit8(code, 0x3C); detail::emit8(code, '\n');
             detail::emit8(code, 0x75); std::size_t not_nl = code.size(); detail::emit8(code, 0);
             detail::emit8(code, 0xB0); detail::emit8(code, '\r');
@@ -1035,7 +1031,7 @@ private:
 
             detail::emit_serial_putc_al(code);
 
-            // Also write printable char to VGA text memory 0xB8000
+            // also write printable char to vga text memory 0xb8000
             detail::emit8(code, 0x3C); detail::emit8(code, 0x20);
             detail::emit8(code, 0x72); std::size_t skip_vga = code.size(); detail::emit8(code, 0);
             {
@@ -1045,9 +1041,9 @@ private:
                 detail::emit8(code, 0x48); detail::emit8(code, 0x8B); detail::emit8(code, 0x0D);
                 detail::emit32(code, static_cast<std::uint32_t>(disp)); // mov rcx, [rip+vga_pos]
             }
-            detail::emit8(code, 0x80); detail::emit8(code, 0xCC); detail::emit8(code, 0x0F); // mov ah, 0x0F (white on black)
-            // mov r8d, 0xB8000; mov [r8+rcx*2], ax
-            detail::emit8(code, 0x41); detail::emit8(code, 0xB8); detail::emit32(code, 0xB8000); // mov r8d, 0xB8000
+            detail::emit8(code, 0x80); detail::emit8(code, 0xCC); detail::emit8(code, 0x0F); // mov ah, 0x0f (white on black)
+            // mov r8d, 0xb8000; mov [r8+rcx*2], ax
+            detail::emit8(code, 0x41); detail::emit8(code, 0xB8); detail::emit32(code, 0xB8000); // mov r8d, 0xb8000
             detail::emit8(code, 0x66); detail::emit8(code, 0x41); detail::emit8(code, 0x89); detail::emit8(code, 0x04); detail::emit8(code, 0x48); // mov [r8+rcx*2], ax
             detail::emit8(code, 0x48); detail::emit8(code, 0xFF); detail::emit8(code, 0xC1); // inc rcx
             {
@@ -1079,7 +1075,7 @@ private:
         detail::emit8(code, 0xFA); detail::emit8(code, 0xF4); detail::emit8(code, 0xEB); detail::emit8(code, 0xFC);
         while (code.size() < layout.rt_shims_offset) detail::emit8(code, 0xCC);
 
-        // === BIOS Runtime Shims + rt_init ===
+        // bios runtime shims + rt_init
         detail::emit8(code, 0xE9); std::size_t jmp_to_init = code.size(); detail::emit32(code, 0);
 
         std::size_t off_ret0 = code.size();
@@ -1088,7 +1084,7 @@ private:
         std::size_t off_ret1 = code.size();
         detail::emit8(code, 0xB8); detail::emit32(code, 1); detail::emit8(code, 0xC3);
 
-        // Bump allocator starting at 0x200000 (2MB mark)
+        // bump allocator starting at 0x200000 (2mb mark)
         std::size_t off_alloc = code.size();
         {
             // r8 = size -> align to 16
@@ -1104,7 +1100,7 @@ private:
             detail::emit8(code, 0xC3);
         }
 
-        // ExitProcess: ACPI shutdown + halt
+        // exitprocess: acpi shutdown + halt
         std::size_t off_exit = code.size();
         detail::emit8(code, 0x66); detail::emit8(code, 0xBA); detail::emit16(code, 0x0604);
         detail::emit8(code, 0x66); detail::emit8(code, 0xB8); detail::emit16(code, 0x2000);
@@ -1120,7 +1116,7 @@ private:
             code[jmp_to_init + 3] = static_cast<std::uint8_t>((rel >> 24) & 0xFF);
         }
 
-        // rt_init: init COM1, init bump heap = 0x200000, populate 32-entry table
+        // rt_init: init com1, init bump heap = 0x200000, populate 32-entry table
         detail::emit_serial_init(code);
         detail::emit8(code, 0x48); detail::emit8(code, 0xC7); detail::emit8(code, 0xC0); detail::emit32(code, 0x200000);
         {
@@ -1142,7 +1138,7 @@ private:
             detail::emit8(code, 0x48); detail::emit8(code, 0x89); detail::emit8(code, 0x05); detail::emit32(code, static_cast<std::uint32_t>(disp));
         };
 
-        // Fill all 32 slots with ret0
+        // fill all 32 slots with ret0
         lea_rax(off_ret0);
         {
             std::size_t rip = code.size() + 7;
@@ -1175,4 +1171,4 @@ private:
 
 } // namespace sable::uefi
 
-#endif // SABLE_BACKEND_UEFI
+#endif // sable_backend_uefi

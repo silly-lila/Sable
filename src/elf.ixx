@@ -1,4 +1,4 @@
-// elf - native Linux x86-64 ELF64 executable generator
+// elf - native linux x86-64 elf64 executable generator
 
 module;
 
@@ -35,7 +35,7 @@ namespace iat = sable::iat;
 using sable::IatFixup;
 using sable::LineMapEntry;
 
-// ELF64 binary structures (portable across Windows & Linux hosts)
+// elf64 binary structures (portable across windows & linux hosts)
 #pragma pack(push, 1)
 struct Elf64_Ehdr {
     std::uint8_t  e_ident[16];
@@ -92,7 +92,7 @@ public:
     static constexpr std::size_t PAGE_ALIGN = 0x1000;
     static constexpr std::size_t TEXT_RVA = 0x1000;
 
-    // Startup routine slots match startup_layout::EXE_* so codegen stays uniform
+    // startup routine slots match startup_layout::exe_* so codegen stays uniform
     static constexpr std::size_t ENTRY_SIZE = startup_layout::EXE_ENTRY_SIZE;
     static constexpr std::size_t PRINT_OFFSET = startup_layout::EXE_PRINT_OFFSET;
     static constexpr std::size_t PRINT_SIZE = startup_layout::PRINT_SIZE;
@@ -109,10 +109,10 @@ public:
     static constexpr std::size_t RT_SHIMS_SIZE = 0xE00;
 
     // .data layout:
-    // [0x000..0x0FF] 32 x 8-byte function pointers (Linux runtime shims)
-    // [0x100..0x11F] heap allocator state (lock, cur, end, reserved)
-    // [0x120..0x19F] 16-bucket power-of-two segregated free-list heads (32B..1MB)
-    // [0x1A0..0x1AF] crash handler state (freeze latch, active flag)
+    // [0x000..0x0ff] 32 x 8-byte function pointers (linux runtime shims)
+    // [0x100..0x11f] heap allocator state (lock, cur, end, reserved)
+    // [0x120..0x19f] 16-bucket power-of-two segregated free-list heads (32b..1mb)
+    // [0x1a0..0x1af] crash handler state (freeze latch, active flag)
     static constexpr std::size_t IAT_TABLE_SIZE = iat_idx::Count * 8;
     static constexpr std::size_t HEAP_STATE_OFFSET = 0x100;
     static constexpr std::size_t CRASH_STATE_OFFSET = 0x1A0;
@@ -155,7 +155,7 @@ public:
         std::size_t src_rva = has_debug ? (data_rva + PAGE_ALIGN) : 0;
         std::size_t srcmap_rva = has_linemap ? (src_rva + align_up(src_size, PAGE_ALIGN)) : 0;
 
-        // Patch IAT fixups in user_code to point into .data[iat_offset]
+        // patch iat fixups in user_code to point into .data[iat_offset]
         for (const auto& fixup : cfg.iat_fixups) {
             if (fixup.patch_site + 4 > user_code.size()) {
                 throw std::logic_error("ELF IAT fixup patch site extends past generated user code");
@@ -171,7 +171,7 @@ public:
             user_code[fixup.patch_site + 3] = static_cast<std::uint8_t>((disp >> 24) & 0xFF);
         }
 
-        // Build .text (entry + print + print_hex + crash handler + Linux runtime shims + user_code)
+        // build .text (entry + print + print_hex + crash handler + linux runtime shims + user_code)
         std::array<std::uint64_t, iat_idx::Count> shim_addrs{};
         auto text = build_code(
             user_code,
@@ -185,12 +185,12 @@ public:
         );
 
         std::size_t text_file_sz = align_up(text.size(), PAGE_ALIGN);
-        // Re-verify text did not grow beyond planned page count
+        // re-verify text did not grow beyond planned page count
         if (text_file_sz > text_pages * PAGE_ALIGN) {
             throw std::overflow_error("ELF .text exceeded planned page allocation");
         }
 
-        // Build .data (32 x 8-byte shim pointer table + zeroed runtime state)
+        // build .data (32 x 8-byte shim pointer table + zeroed runtime state)
         std::vector<std::uint8_t> data(DATA_BASE_SIZE, 0);
         for (std::size_t i = 0; i < iat_idx::Count; ++i) {
             std::uint64_t addr = shim_addrs[i];
@@ -200,7 +200,7 @@ public:
         std::size_t src_file_sz = has_debug ? align_up(src_size, PAGE_ALIGN) : 0;
         std::size_t srcmap_file_sz = has_linemap ? align_up(srcmap_size, PAGE_ALIGN) : 0;
 
-        // Program headers: .text, .data, optional .src, optional .srcmap
+        // program headers: .text, .data, optional .src, optional .srcmap
         std::vector<Elf64_Phdr> phdrs;
         std::size_t text_file_off = PAGE_ALIGN;
         std::size_t data_file_off = text_file_off + text_file_sz;
@@ -261,10 +261,10 @@ public:
         ehdr.e_ident[1] = 'E';
         ehdr.e_ident[2] = 'L';
         ehdr.e_ident[3] = 'F';
-        ehdr.e_ident[4] = 2;  // ELFCLASS64
-        ehdr.e_ident[5] = 1;  // ELFDATA2LSB
-        ehdr.e_ident[6] = 1;  // EV_CURRENT
-        ehdr.e_ident[7] = 0;  // ELFOSABI_NONE (SysV)
+        ehdr.e_ident[4] = 2;  // elfclass64
+        ehdr.e_ident[5] = 1;  // elfdata2lsb
+        ehdr.e_ident[6] = 1;  // ev_current
+        ehdr.e_ident[7] = 0;  // elfosabi_none (sysv)
         ehdr.e_type = ET_EXEC;
         ehdr.e_machine = EM_X86_64;
         ehdr.e_version = 1;
@@ -412,7 +412,7 @@ private:
         throw std::overflow_error(std::format("ELF {} overflowed slot: {} > {} bytes", name, actual, slot_size));
     }
 
-    // Call a local function at target_offset within .text
+    // call a local function at target_offset within .text
     static void emit_call_local(std::vector<std::uint8_t>& code, std::size_t target_offset, const char* what) {
         std::size_t pos = code.size();
         std::int32_t rel = checked_rel32(
@@ -421,7 +421,7 @@ private:
         emit32(code, static_cast<std::uint32_t>(rel));
     }
 
-    // Emit inline null-terminated string print via print_impl (rcx = str)
+    // emit inline null-terminated string print via print_impl (rcx = str)
     static void emit_print_inline(std::vector<std::uint8_t>& code, const char* str, std::size_t len_with_nul) {
         // call $+5+len; db str; pop rcx; call print_impl
         emit8(code, 0xE8);
@@ -433,11 +433,11 @@ private:
         emit_call_local(code, PRINT_OFFSET, "inline print call");
     }
 
-    // Print unsigned decimal in RAX using stack buffer + print_impl
+    // print unsigned decimal in rax using stack buffer + print_impl
     static void emit_decimal_print(std::vector<std::uint8_t>& code) {
         // preserves rbx, rsi, rdi; clobbers rax, rcx, rdx, r8, r9
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x30); // sub rsp, 0x30
-        emit8(code, 0x4C); emit8(code, 0x8D); emit8(code, 0x4C); emit8(code, 0x24); emit8(code, 0x2F); // lea r9, [rsp+0x2F]
+        emit8(code, 0x4C); emit8(code, 0x8D); emit8(code, 0x4C); emit8(code, 0x24); emit8(code, 0x2F); // lea r9, [rsp+0x2f]
         emit8(code, 0x41); emit8(code, 0xC6); emit8(code, 0x01); emit8(code, 0x00); // mov byte [r9], 0
         emit8(code, 0x41); emit8(code, 0xB8); emit32(code, 10); // mov r8d, 10
         std::size_t loop_top = code.size();
@@ -455,14 +455,14 @@ private:
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC4); emit8(code, 0x30); // add rsp, 0x30
     }
 
-    // print_impl(const char* rcx) -> SYS_write(1, rcx, strlen(rcx))
-    // Preserves Win64 callee-saved regs (rdi, rsi, rbx, rbp, r12-r15)
+    // print_impl(const char* rcx) -> sys_write(1, rcx, strlen(rcx))
+    // preserves win64 callee-saved regs (rdi, rsi, rbx, rbp, r12-r15)
     static void build_print_impl(std::vector<std::uint8_t>& code) {
         emit8(code, 0x57); // push rdi
         emit8(code, 0x56); // push rsi
         emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC9); // test rcx, rcx
         emit8(code, 0x74); std::size_t jz_done = code.size(); emit8(code, 0);
-        // Compute strlen(rcx) into rdx
+        // compute strlen(rcx) into rdx
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCE); // mov rsi, rcx
         emit8(code, 0x31); emit8(code, 0xD2); // xor edx, edx
         std::size_t len_loop = code.size();
@@ -475,8 +475,8 @@ private:
         patch8(code, jz_write, "strlen done");
         emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xD2); // test rdx, rdx
         emit8(code, 0x74); std::size_t jz_empty = code.size(); emit8(code, 0);
-        // SYS_write(1, rsi, rdx)
-        emit8(code, 0xB8); emit32(code, 1); // mov eax, 1 (SYS_write)
+        // sys_write(1, rsi, rdx)
+        emit8(code, 0xB8); emit32(code, 1); // mov eax, 1 (sys_write)
         emit8(code, 0xBF); emit32(code, 1); // mov edi, 1 (stdout)
         emit8(code, 0x0F); emit8(code, 0x05); // syscall
         patch8(code, jz_done, "print null");
@@ -496,7 +496,7 @@ private:
         emit8(code, 0xB9); emit32(code, 16); // mov ecx, 16
         std::size_t loop = code.size();
         emit8(code, 0x89); emit8(code, 0xC2); // mov edx, eax
-        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0x0F); // and edx, 0xF
+        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0x0F); // and edx, 0xf
         emit8(code, 0x83); emit8(code, 0xFA); emit8(code, 0x0A); // cmp edx, 10
         emit8(code, 0x72); std::size_t jb_dig = code.size(); emit8(code, 0);
         emit8(code, 0x83); emit8(code, 0xC2); emit8(code, 'A' - 10 - '0'); // add edx, 7
@@ -509,11 +509,11 @@ private:
         emit8(code, 0x75);
         emit8(code, static_cast<std::uint8_t>(checked_rel8(
             static_cast<std::int64_t>(loop) - static_cast<std::int64_t>(code.size() + 1), "hex loop")));
-        // SYS_write(1, rsp, 16)
+        // sys_write(1, rsp, 16)
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE6); // mov rsi, rsp
         emit8(code, 0xBA); emit32(code, 16); // mov edx, 16
         emit8(code, 0xBF); emit32(code, 1);  // mov edi, 1
-        emit8(code, 0xB8); emit32(code, 1);  // mov eax, 1 (SYS_write)
+        emit8(code, 0xB8); emit32(code, 1);  // mov eax, 1 (sys_write)
         emit8(code, 0x0F); emit8(code, 0x05); // syscall
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC4); emit8(code, 0x20); // add rsp, 0x20
         emit8(code, 0x5E); // pop rsi
@@ -521,17 +521,17 @@ private:
         emit8(code, 0xC3); // ret
     }
 
-    // Emits x86-64 instruction length decoder subroutine:
+    // emits x86-64 instruction length decoder subroutine:
     // input:  rcx = instruction pointer
     // output: eax = instruction length in bytes (1..15)
     static void emit_insn_len_decoder(std::vector<std::uint8_t>& code) {
-        // Saves rbx, rsi, rdi; walks legacy prefixes, REX, 0F escape, ModRM+SIB+disp+imm
+        // saves rbx, rsi, rdi; walks legacy prefixes, rex, 0f escape, modrm+sib+disp+imm
         emit8(code, 0x53); // push rbx
         emit8(code, 0x56); // push rsi
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCE); // mov rsi, rcx (start)
-        emit8(code, 0x31); emit8(code, 0xDB); // xor ebx, ebx (flags: bit0=66, bit1=REX.W, bit2=has_0F)
+        emit8(code, 0x31); emit8(code, 0xDB); // xor ebx, ebx (flags: bit0=66, bit1=rex.w, bit2=has_0f)
 
-        // Legacy prefixes: 66, 67, F0, F2, F3, 2E, 36, 3E, 26, 64, 65
+        // legacy prefixes: 66, 67, f0, f2, f3, 2e, 36, 3e, 26, 64, 65
         std::size_t pfx_loop = code.size();
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x06); // movzx eax, byte [rsi]
         emit8(code, 0x3C); emit8(code, 0x66); // cmp al, 0x66
@@ -551,12 +551,12 @@ private:
             patch8(code, skip, "pfx skip");
         }
 
-        // REX prefix: 0x40..0x4F
+        // rex prefix: 0x40..0x4f
         emit8(code, 0x89); emit8(code, 0xC2); // mov edx, eax
-        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0xF0); // and edx, 0xF0
+        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0xF0); // and edx, 0xf0
         emit8(code, 0x83); emit8(code, 0xFA); emit8(code, 0x40); // cmp edx, 0x40
         emit8(code, 0x75); std::size_t no_rex = code.size(); emit8(code, 0);
-        emit8(code, 0xA8); emit8(code, 0x08); // test al, 8 (REX.W)
+        emit8(code, 0xA8); emit8(code, 0x08); // test al, 8 (rex.w)
         emit8(code, 0x74); std::size_t no_rexw = code.size(); emit8(code, 0);
         emit8(code, 0x83); emit8(code, 0xCB); emit8(code, 0x02); // or ebx, 2
         patch8(code, no_rexw, "no rexw");
@@ -564,28 +564,28 @@ private:
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x06); // movzx eax, byte [rsi]
         patch8(code, no_rex, "no rex");
 
-        // Consume primary opcode byte
+        // consume primary opcode byte
         emit8(code, 0x48); emit8(code, 0xFF); emit8(code, 0xC6); // inc rsi
 
-        // Single-byte no-ModRM opcodes we commonly see: 0xCC (int3), 0x90 (nop), 0xC3 (ret)
+        // single-byte no-modrm opcodes we commonly see: 0xcc (int3), 0x90 (nop), 0xc3 (ret)
         emit8(code, 0x3C); emit8(code, 0xCC);
         emit8(code, 0x0F); emit8(code, 0x84); std::size_t je_done_int3 = code.size(); emit32(code, 0);
 
-        // 0x0F two-byte escape
+        // 0x0f two-byte escape
         emit8(code, 0x3C); emit8(code, 0x0F);
         emit8(code, 0x75); std::size_t not_0f = code.size(); emit8(code, 0);
         emit8(code, 0x83); emit8(code, 0xCB); emit8(code, 0x04); // or ebx, 4
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x06); // movzx eax, byte [rsi]
         emit8(code, 0x48); emit8(code, 0xFF); emit8(code, 0xC6); // inc rsi
-        // UD2 = 0F 0B (2 bytes, no ModRM!)
+        // ud2 = 0f 0b (2 bytes, no modrm!)
         emit8(code, 0x3C); emit8(code, 0x0B);
         emit8(code, 0x0F); emit8(code, 0x84); std::size_t je_done_ud2 = code.size(); emit32(code, 0);
         patch8(code, not_0f, "not 0f");
 
-        // Save opcode in r8d
+        // save opcode in r8d
         emit8(code, 0x41); emit8(code, 0x89); emit8(code, 0xC0); // mov r8d, eax
 
-        // Parse ModRM byte: [rsi], inc rsi
+        // parse modrm byte: [rsi], inc rsi
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x16); // movzx edx, byte [rsi]
         emit8(code, 0x48); emit8(code, 0xFF); emit8(code, 0xC6); // inc rsi
         // mod = edx >> 6, rm = edx & 7, reg = (edx >> 3) & 7
@@ -594,16 +594,16 @@ private:
         emit8(code, 0xC1); emit8(code, 0xE8); emit8(code, 0x06); // shr eax, 6 (mod)
         emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0x07); // and edx, 7 (rm)
 
-        // If mod == 3: no SIB, no disp
+        // if mod == 3: no sib, no disp
         emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 0x03);
         emit8(code, 0x74); std::size_t je_mod3 = code.size(); emit8(code, 0);
 
-        // If rm == 4: SIB byte present
+        // if rm == 4: sib byte present
         emit8(code, 0x83); emit8(code, 0xFA); emit8(code, 0x04);
         emit8(code, 0x75); std::size_t no_sib = code.size(); emit8(code, 0);
-        emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x16); // movzx edx, byte [rsi] (SIB)
+        emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0x16); // movzx edx, byte [rsi] (sib)
         emit8(code, 0x48); emit8(code, 0xFF); emit8(code, 0xC6); // inc rsi
-        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0x07); // and edx, 7 (SIB base)
+        emit8(code, 0x83); emit8(code, 0xE2); emit8(code, 0x07); // and edx, 7 (sib base)
         patch8(code, no_sib, "no sib");
 
         // mod == 0 && (rm/base == 5): disp32
@@ -632,12 +632,12 @@ private:
 
 
 
-        // Re-check common store-imm opcodes cleanly:
-        // If !(ebx & 4): C6 -> +1; C7 -> +4 (or +2 if 66); 80/83 -> +1; 81 -> +4; F6 /0 -> +1; F7 /0 -> +4
+        // re-check common store-imm opcodes cleanly:
+        // if !(ebx & 4): c6 -> +1; c7 -> +4 (or +2 if 66); 80/83 -> +1; 81 -> +4; f6 /0 -> +1; f7 /0 -> +4
         emit8(code, 0xF6); emit8(code, 0xC3); emit8(code, 0x04); // test bl, 4
         emit8(code, 0x75); std::size_t done_imm_0f = code.size(); emit8(code, 0);
 
-        // C7 or 81 -> +4 (or +2 if 66 && !REX.W)
+        // c7 or 81 -> +4 (or +2 if 66 && !rex.w)
         emit8(code, 0x41); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 0xC7);
         emit8(code, 0x74); std::size_t is_imm32_1 = code.size(); emit8(code, 0);
         emit8(code, 0x41); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 0x81);
@@ -647,7 +647,7 @@ private:
         emit8(code, 0xEB); std::size_t jmp_done_imm = code.size(); emit8(code, 0);
         patch8(code, not_imm32, "not imm32");
 
-        // C6 or 83 -> +1
+        // c6 or 83 -> +1
         emit8(code, 0x41); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 0xC6);
         emit8(code, 0x74); std::size_t is_imm8_1 = code.size(); emit8(code, 0);
         emit8(code, 0x41); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 0x83);
@@ -658,7 +658,7 @@ private:
         patch8(code, jmp_done_imm, "done imm");
         patch8(code, done_imm_0f, "done imm 0f");
 
-        // Done: eax = rsi - rcx
+        // done: eax = rsi - rcx
         patch32(code, je_done_int3);
         patch32(code, je_done_ud2);
         emit8(code, 0x48); emit8(code, 0x29); emit8(code, 0xCE); // sub rsi, rcx
@@ -668,10 +668,10 @@ private:
         emit8(code, 0xC3); // ret
     }
 
-    // Linux signal handler (installed via rt_sigaction with SA_SIGINFO | SA_RESTORER)
-    // SysV ABI entry: rdi = sig, rsi = siginfo_t*, rdx = ucontext_t*
-    // ucontext_t offsets (x86-64 Linux):
-    //   REG_RAX = +0x90, REG_RDX = +0x88, REG_RIP = +0xA8, REG_ERR = +0xC0
+    // linux signal handler (installed via rt_sigaction with sa_siginfo | sa_restorer)
+    // sysv abi entry: rdi = sig, rsi = siginfo_t*, rdx = ucontext_t*
+    // ucontext_t offsets (x86-64 linux):
+    // reg_rax = +0x90, reg_rdx = +0x88, reg_rip = +0xa8, reg_err = +0xc0
     void build_crash_handler(
         std::vector<std::uint8_t>& code,
         std::size_t user_code_offset,
@@ -681,14 +681,14 @@ private:
         std::size_t data_rva,
         ast::HealingMode healing_mode
     ) {
-        // First 8 bytes of slot: rt_sigreturn trampoline! (offset CRASH_HANDLER_OFFSET + 0)
-        // Wait: entry of handler is at CRASH_HANDLER_OFFSET, so put trampoline right after handler
-        // and return its offset via a helper! Actually, even simpler:
-        // Handler starts at CRASH_HANDLER_OFFSET. We jump over the 7-byte sigreturn trampoline?
-        // No, better: put `jmp handler_body` (2 bytes) at +0, `mov eax, 15; syscall` (7 bytes) at +2!
-        // Then sa_restorer = CRASH_HANDLER_OFFSET + 2, sa_handler = CRASH_HANDLER_OFFSET + 0!
+        // first 8 bytes of slot: rt_sigreturn trampoline! (offset crash_handler_offset + 0)
+        // wait: entry of handler is at crash_handler_offset, so put trampoline right after handler
+        // and return its offset via a helper! actually, even simpler:
+        // handler starts at crash_handler_offset. we jump over the 7-byte sigreturn trampoline?
+        // no, better: put `jmp handler_body` (2 bytes) at +0, `mov eax, 15; syscall` (7 bytes) at +2!
+        // then sa_restorer = crash_handler_offset + 2, sa_handler = crash_handler_offset + 0!
         emit8(code, 0xEB); emit8(code, 0x07); // jmp +7 -> handler_body (at +9)
-        // +2: sa_restorer (SYS_rt_sigreturn = 15)
+        // +2: sa_restorer (sys_rt_sigreturn = 15)
         emit8(code, 0xB8); emit32(code, 15);  // mov eax, 15
         emit8(code, 0x0F); emit8(code, 0x05); // syscall
 
@@ -699,19 +699,19 @@ private:
         emit8(code, 0x41); emit8(code, 0x54); // push r12 (sig)
         emit8(code, 0x41); emit8(code, 0x55); // push r13 (siginfo_t*)
         emit8(code, 0x41); emit8(code, 0x56); // push r14 (ucontext_t*)
-        emit8(code, 0x41); emit8(code, 0x57); // push r15 (crash RIP)
+        emit8(code, 0x41); emit8(code, 0x57); // push r15 (crash rip)
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x28); // sub rsp, 0x28
 
         emit8(code, 0x41); emit8(code, 0x89); emit8(code, 0xFC); // mov r12d, edi (sig)
         emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xF5); // mov r13, rsi (siginfo)
         emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD6); // mov r14, rdx (ucontext)
-        emit8(code, 0x4D); emit8(code, 0x8B); emit8(code, 0xBE); emit32(code, 0xA8); // mov r15, [r14 + 0xA8] (REG_RIP)
+        emit8(code, 0x4D); emit8(code, 0x8B); emit8(code, 0xBE); emit32(code, 0xA8); // mov r15, [r14 + 0xa8] (reg_rip)
 
-        // Banner
+        // banner
         emit_print_inline(code, "\n=== SABLE CRASH DETECTED ===\n\0", 31);
 
-        // Identify signal -> print matching Sable exception name
-        // SIGSEGV (11) or SIGBUS (7) -> ACCESS_VIOLATION
+        // identify signal -> print matching sable exception name
+        // sigsegv (11) or sigbus (7) -> access_violation
         emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 11);
         emit8(code, 0x74); std::size_t is_av1 = code.size(); emit8(code, 0);
         emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 7);
@@ -721,21 +721,21 @@ private:
         emit8(code, 0xE9); std::size_t jmp_after_ex1 = code.size(); emit32(code, 0);
         patch8(code, not_av, "not av");
 
-        // SIGFPE (8) -> INTEGER_DIVIDE_BY_ZERO
+        // sigfpe (8) -> integer_divide_by_zero
         emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 8);
         emit8(code, 0x75); std::size_t not_fpe = code.size(); emit8(code, 0);
         emit_print_inline(code, "  Exception: INTEGER_DIVIDE_BY_ZERO\n\0", 37);
         emit8(code, 0xE9); std::size_t jmp_after_ex2 = code.size(); emit32(code, 0);
         patch8(code, not_fpe, "not fpe");
 
-        // SIGILL (4) -> ILLEGAL_INSTRUCTION
+        // sigill (4) -> illegal_instruction
         emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 4);
         emit8(code, 0x75); std::size_t not_ill = code.size(); emit8(code, 0);
         emit_print_inline(code, "  Exception: ILLEGAL_INSTRUCTION\n\0", 34);
         emit8(code, 0xE9); std::size_t jmp_after_ex3 = code.size(); emit32(code, 0);
         patch8(code, not_ill, "not ill");
 
-        // SIGTRAP (5) -> BREAKPOINT
+        // sigtrap (5) -> breakpoint
         emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 5);
         emit8(code, 0x75); std::size_t not_trap = code.size(); emit8(code, 0);
         emit_print_inline(code, "  Exception: BREAKPOINT\n\0", 25);
@@ -749,15 +749,15 @@ private:
         patch32(code, jmp_after_ex3);
         patch32(code, jmp_after_ex4);
 
-        // Print RIP
+        // print rip
         emit_print_inline(code, "  RIP: 0x\0", 10);
         emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xF9); // mov rcx, r15
         emit_call_local(code, PRINT_HEX_OFFSET, "crash rip hex");
         emit_print_inline(code, "\n\0", 2);
 
-        // Source line map lookup if srcmap_rva != 0
+        // source line map lookup if srcmap_rva != 0
         if (srcmap_rva != 0) {
-            // user_off = r15 - (IMAGE_BASE + TEXT_RVA + user_code_offset)
+            // user_off = r15 - (image_base + text_rva + user_code_offset)
             std::uint64_t user_base = IMAGE_BASE + TEXT_RVA + user_code_offset;
             emit8(code, 0x48); emit8(code, 0xB8); emit64(code, user_base); // mov rax, user_base
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xF9); // mov rcx, r15
@@ -765,7 +765,7 @@ private:
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xF9); emit32(code, static_cast<std::uint32_t>(user_code_size));
             emit8(code, 0x0F); emit8(code, 0x83); std::size_t jae_no_line = code.size(); emit32(code, 0);
 
-            // Walk srcmap: [uint32 count] followed by count * {uint32 code_offset, uint32 line}
+            // walk srcmap: [uint32 count] followed by count * {uint32 code_offset, uint32 line}
             emit8(code, 0x48); emit8(code, 0xBB); emit64(code, IMAGE_BASE + srcmap_rva); // mov rbx, srcmap_va
             emit8(code, 0x8B); emit8(code, 0x13); // mov edx, [rbx] (count)
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC3); emit8(code, 0x04); // add rbx, 4
@@ -796,33 +796,33 @@ private:
         }
 
         if (healing_mode == ast::HealingMode::Auto) {
-            // Auto-heal: decode faulting instruction length, zero RAX/RDX on div0 or AV load, advance REG_RIP
-            // If SIGFPE (8): zero REG_RAX (+0x90) and REG_RDX (+0x88)
+            // auto-heal: decode faulting instruction length, zero rax/rdx on div0 or av load, advance reg_rip
+            // if sigfpe (8): zero reg_rax (+0x90) and reg_rdx (+0x88)
             emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 8);
             emit8(code, 0x75); std::size_t not_heal_fpe = code.size(); emit8(code, 0);
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0x86); emit32(code, 0x90); emit32(code, 0); // mov qword [r14+0x90], 0
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0x86); emit32(code, 0x88); emit32(code, 0); // mov qword [r14+0x88], 0
             patch8(code, not_heal_fpe, "not heal fpe");
 
-            // If SIGSEGV/SIGBUS and read fault (!(REG_ERR & 2)): zero REG_RAX (+0x90) so loaded value is safely 0
+            // if sigsegv/sigbus and read fault (!(reg_err & 2)): zero reg_rax (+0x90) so loaded value is safely 0
             emit8(code, 0x41); emit8(code, 0x83); emit8(code, 0xFC); emit8(code, 11);
             emit8(code, 0x75); std::size_t not_heal_av = code.size(); emit8(code, 0);
-            emit8(code, 0x41); emit8(code, 0xF6); emit8(code, 0x86); emit32(code, 0xC0); emit8(code, 0x02); // test byte [r14+0xC0], 2
+            emit8(code, 0x41); emit8(code, 0xF6); emit8(code, 0x86); emit32(code, 0xC0); emit8(code, 0x02); // test byte [r14+0xc0], 2
             emit8(code, 0x75); std::size_t av_is_write = code.size(); emit8(code, 0);
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0x86); emit32(code, 0x90); emit32(code, 0); // mov qword [r14+0x90], 0
             patch8(code, av_is_write, "av write");
             patch8(code, not_heal_av, "not heal av");
 
-            // Call insn_len_decoder(rcx = r15)
+            // call insn_len_decoder(rcx = r15)
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xF9); // mov rcx, r15
             emit8(code, 0xE8); std::size_t call_dec_fixup = code.size(); emit32(code, 0);
-            // Advance [r14 + 0xA8] (REG_RIP) by eax
+            // advance [r14 + 0xa8] (reg_rip) by eax
             emit8(code, 0x48); emit8(code, 0x98); // cdqe
-            emit8(code, 0x49); emit8(code, 0x01); emit8(code, 0x86); emit32(code, 0xA8); // add [r14+0xA8], rax
+            emit8(code, 0x49); emit8(code, 0x01); emit8(code, 0x86); emit32(code, 0xA8); // add [r14+0xa8], rax
 
             emit_print_inline(code, "  [HEAL] skipped faulting instruction, continuing\n\0", 51);
 
-            // Epilogue: return to kernel via sa_restorer (rt_sigreturn)
+            // epilogue: return to kernel via sa_restorer (rt_sigreturn)
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC4); emit8(code, 0x28);
             emit8(code, 0x41); emit8(code, 0x5F);
             emit8(code, 0x41); emit8(code, 0x5E);
@@ -832,14 +832,14 @@ private:
             emit8(code, 0x5D);
             emit8(code, 0xC3);
 
-            // Emit instruction length decoder subroutine right here
+            // emit instruction length decoder subroutine right here
             patch32(code, call_dec_fixup);
             emit_insn_len_decoder(code);
         } else {
-            // Non-auto healing (Freeze / Off): exit with 128 + sig
+            // non-auto healing (freeze / off): exit with 128 + sig
             emit8(code, 0x44); emit8(code, 0x89); emit8(code, 0xE7); // mov edi, r12d
             emit8(code, 0x81); emit8(code, 0xC7); emit32(code, 128); // add edi, 128
-            emit8(code, 0xB8); emit32(code, 231); // SYS_exit_group
+            emit8(code, 0xB8); emit32(code, 231); // sys_exit_group
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0xEB); emit8(code, 0xFE);
         }
@@ -847,9 +847,9 @@ private:
         (void)data_rva;
     }
 
-    // Emit Linux signal handler installer helper (called from _start when healing != Off,
-    // and also used as the AddVectoredExceptionHandler shim!).
-    // Installs crash_handler_va with SA_SIGINFO|SA_RESTORER for SIGSEGV(11), SIGBUS(7), SIGFPE(8), SIGILL(4), SIGTRAP(5).
+    // emit linux signal handler installer helper (called from _start when healing != off,
+    // and also used as the addvectoredexceptionhandler shim!).
+    // installs crash_handler_va with sa_siginfo|sa_restorer for sigsegv(11), sigbus(7), sigfpe(8), sigill(4), sigtrap(5).
     static void emit_install_signal_handlers(std::vector<std::uint8_t>& code) {
         // struct kernel_sigaction { void* sa_handler; uint64_t sa_flags; void* sa_restorer; uint64_t sa_mask; } (32 bytes)
         emit8(code, 0x57); // push rdi
@@ -859,7 +859,7 @@ private:
 
         std::uint64_t handler_va = IMAGE_BASE + TEXT_RVA + CRASH_HANDLER_OFFSET;
         std::uint64_t restorer_va = handler_va + 2;
-        constexpr std::uint64_t SA_FLAGS = 0x04000004ULL; // SA_RESTORER (0x04000000) | SA_SIGINFO (0x04)
+        constexpr std::uint64_t SA_FLAGS = 0x04000004ULL; // sa_restorer (0x04000000) | sa_siginfo (0x04)
 
         emit8(code, 0x48); emit8(code, 0xB8); emit64(code, handler_va);
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0x04); emit8(code, 0x24); // [rsp+0] = handler
@@ -872,9 +872,9 @@ private:
         for (int sig : {11, 7, 8, 4, 5}) {
             emit8(code, 0xBF); emit32(code, static_cast<std::uint32_t>(sig)); // edi = sig
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE6); // rsi = &act
-            emit8(code, 0x31); emit8(code, 0xD2); // rdx = NULL
+            emit8(code, 0x31); emit8(code, 0xD2); // rdx = null
             emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 8); // r10d = 8 (sizeof sigset_t)
-            emit8(code, 0xB8); emit32(code, 13); // eax = 13 (SYS_rt_sigaction)
+            emit8(code, 0xB8); emit32(code, 13); // eax = 13 (sys_rt_sigaction)
             emit8(code, 0x0F); emit8(code, 0x05); // syscall
         }
 
@@ -886,7 +886,7 @@ private:
         emit8(code, 0xC3);
     }
 
-    // Build all 32 Linux syscall runtime shims (Win64 ABI -> Linux x86-64 syscalls)
+    // build all 32 linux syscall runtime shims (win64 abi -> linux x86-64 syscalls)
     void build_runtime_shims(
         std::vector<std::uint8_t>& code,
         std::size_t data_rva,
@@ -900,24 +900,24 @@ private:
         std::uint64_t stub_ret0 = addr_here();
         emit8(code, 0x31); emit8(code, 0xC0); emit8(code, 0xC3);
 
-        // 2. stub_ret1: mov eax, 1; ret (GetProcessHeap, AllocConsole, SetConsoleTitleA, SetConsoleMode)
+        // 2. stub_ret1: mov eax, 1; ret (getprocessheap, allocconsole, setconsoletitlea, setconsolemode)
         std::uint64_t stub_ret1 = addr_here();
         emit8(code, 0xB8); emit32(code, 1); emit8(code, 0xC3);
 
-        // 3. ExitProcess(rcx = code) -> SYS_exit_group(231, rdi = rcx & 0xFF)
+        // 3. exitprocess(rcx = code) -> sys_exit_group(231, rdi = rcx & 0xff)
         std::uint64_t fn_exit = addr_here();
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0xF9); // movzx edi, cl
-        emit8(code, 0xB8); emit32(code, 231); // SYS_exit_group
+        emit8(code, 0xB8); emit32(code, 231); // sys_exit_group
         emit8(code, 0x0F); emit8(code, 0x05);
         emit8(code, 0xEB); emit8(code, 0xFE);
 
-        // 4. GetCurrentProcessId() -> SYS_getpid(39)
+        // 4. getcurrentprocessid() -> sys_getpid(39)
         std::uint64_t fn_getpid = addr_here();
         emit8(code, 0xB8); emit32(code, 39);
         emit8(code, 0x0F); emit8(code, 0x05);
         emit8(code, 0xC3);
 
-        // 5. GetStdHandle(rcx) -> -11->1, -12->2, -10->0
+        // 5. getstdhandle(rcx) -> -11->1, -12->2, -10->0
         std::uint64_t fn_getstd = addr_here();
         emit8(code, 0xB8); emit32(code, 1);
         emit8(code, 0x83); emit8(code, 0xF9); emit8(code, static_cast<std::uint8_t>(-10));
@@ -928,7 +928,7 @@ private:
         emit8(code, 0xB8); emit32(code, 2); emit8(code, 0xC3);
         emit8(code, 0xC3);
 
-        // 6. Sleep(rcx = ms) -> SYS_nanosleep(35, &ts, NULL)
+        // 6. sleep(rcx = ms) -> sys_nanosleep(35, &ts, null)
         std::uint64_t fn_sleep = addr_here();
         emit8(code, 0x57); emit8(code, 0x56); // push rdi; push rsi
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x18); // sub rsp, 24
@@ -941,18 +941,18 @@ private:
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0x54); emit8(code, 0x24); emit8(code, 0x08); // [rsp+8]=nsec
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE7); // mov rdi, rsp
         emit8(code, 0x31); emit8(code, 0xF6); // xor esi, esi
-        emit8(code, 0xB8); emit32(code, 35); // SYS_nanosleep
+        emit8(code, 0xB8); emit32(code, 35); // sys_nanosleep
         emit8(code, 0x0F); emit8(code, 0x05);
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC4); emit8(code, 0x18);
         emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
 
-        // 7. GetTickCount64() -> SYS_clock_gettime(228, CLOCK_MONOTONIC=1, &ts) -> sec*1000 + nsec/1000000
+        // 7. gettickcount64() -> sys_clock_gettime(228, clock_monotonic=1, &ts) -> sec*1000 + nsec/1000000
         std::uint64_t fn_tick = addr_here();
         emit8(code, 0x57); emit8(code, 0x56);
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x18);
-        emit8(code, 0xBF); emit32(code, 1); // CLOCK_MONOTONIC
+        emit8(code, 0xBF); emit32(code, 1); // clock_monotonic
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE6); // rsi = rsp
-        emit8(code, 0xB8); emit32(code, 228); // SYS_clock_gettime
+        emit8(code, 0xB8); emit32(code, 228); // sys_clock_gettime
         emit8(code, 0x0F); emit8(code, 0x05);
         emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x04); emit8(code, 0x24); // rax = sec
         emit8(code, 0x48); emit8(code, 0x69); emit8(code, 0xC8); emit32(code, 1000); // imul rcx, rax, 1000
@@ -964,19 +964,19 @@ private:
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC4); emit8(code, 0x18);
         emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
 
-        // 8. HeapAlloc(rcx=heap, rdx=flags, r8=size) -> O(1) power-of-two segregated free-list + 8MB arena + THP mmap
-        // Layout at heap_state_va (in .data, 4KB zeroed):
-        //   +0x00: uint32 spinlock
-        //   +0x08: uint64 arena_cur
-        //   +0x10: uint64 arena_end
-        //   +0x20..+0x9F: uint64 freelist[16] (payload sizes 32, 64, 128, ..., 1MB)
-        // Header at [user_ptr - 32]:
-        //   [user_ptr - 32]: uint64 total_bytes (payload + 32, or mmap_size)
-        //   [user_ptr - 24]: uint64 tag (1 = direct mmap, 0x100 + bucket = pooled)
+        // 8. heapalloc(rcx=heap, rdx=flags, r8=size) -> o(1) power-of-two segregated free-list + 8mb arena + thp mmap
+        // layout at heap_state_va (in .data, 4kb zeroed):
+        // +0x00: uint32 spinlock
+        // +0x08: uint64 arena_cur
+        // +0x10: uint64 arena_end
+        // +0x20..+0x9f: uint64 freelist[16] (payload sizes 32, 64, 128, ..., 1mb)
+        // header at [user_ptr - 32]:
+        // [user_ptr - 32]: uint64 total_bytes (payload + 32, or mmap_size)
+        // [user_ptr - 24]: uint64 tag (1 = direct mmap, 0x100 + bucket = pooled)
         std::uint64_t fn_heap_alloc = addr_here();
         {
             std::uint64_t heap_state_va = IMAGE_BASE + data_rva + HEAP_STATE_OFFSET;
-            // Save Win64 callee-saved regs: rbx, rdi, rsi, r12, r13
+            // save win64 callee-saved regs: rbx, rdi, rsi, r12, r13
             emit8(code, 0x53); // push rbx
             emit8(code, 0x57); // push rdi
             emit8(code, 0x56); // push rsi
@@ -984,20 +984,20 @@ private:
             emit8(code, 0x41); emit8(code, 0x55); // push r13 (bucket)
             emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD4); // mov r12, rdx (save flags)
 
-            // If size > 1MB (0x100000): direct SYS_mmap (+ MADV_HUGEPAGE if >= 2MB)
+            // if size > 1mb (0x100000): direct sys_mmap (+ madv_hugepage if >= 2mb)
             emit8(code, 0x49); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 1024 * 1024);
             emit8(code, 0x0F); emit8(code, 0x86); std::size_t jbe_pooled = code.size(); emit32(code, 0);
 
-            // Large allocation path: rbx = align_up(r8 + 32, 4096)
+            // large allocation path: rbx = align_up(r8 + 32, 4096)
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x98); emit32(code, 32 + 4095); // lea rbx, [r8+4127]
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xE3); emit32(code, 0xFFFFF000); // and rbx, ~4095
             emit8(code, 0x31); emit8(code, 0xFF); // rdi = 0
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xDE); // rsi = rbx
-            emit8(code, 0xBA); emit32(code, 3); // PROT_READ|PROT_WRITE
-            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // MAP_PRIVATE|MAP_ANONYMOUS
+            emit8(code, 0xBA); emit32(code, 3); // prot_read|prot_write
+            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // map_private|map_anonymous
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1));
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xC9);
-            emit8(code, 0xB8); emit32(code, 9); // SYS_mmap
+            emit8(code, 0xB8); emit32(code, 9); // sys_mmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x3D); emit32(code, 0xFFFFF000);
             emit8(code, 0x72); std::size_t mmap_ok = code.size(); emit8(code, 0);
@@ -1005,14 +1005,14 @@ private:
             emit8(code, 0xE9); std::size_t jmp_ret_fail = code.size(); emit32(code, 0);
             patch8(code, mmap_ok, "mmap ok");
 
-            // If rbx >= 2MB: hint MADV_HUGEPAGE (14) via SYS_madvise (28) to slash page faults on huge SIMD arrays
+            // if rbx >= 2mb: hint madv_hugepage (14) via sys_madvise (28) to slash page faults on huge simd arrays
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xFB); emit32(code, 2 * 1024 * 1024);
             emit8(code, 0x72); std::size_t skip_thp = code.size(); emit8(code, 0);
             emit8(code, 0x50); // save rax
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xC7); // rdi = ptr
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xDE); // rsi = len
-            emit8(code, 0xBA); emit32(code, 14); // MADV_HUGEPAGE
-            emit8(code, 0xB8); emit32(code, 28); // SYS_madvise
+            emit8(code, 0xBA); emit32(code, 14); // madv_hugepage
+            emit8(code, 0xB8); emit32(code, 28); // sys_madvise
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x58); // restore rax
             patch8(code, skip_thp, "skip thp");
@@ -1022,14 +1022,14 @@ private:
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC0); emit8(code, 0x20); // return ptr + 32
             emit8(code, 0xE9); std::size_t jmp_ret_large = code.size(); emit32(code, 0);
 
-            // Pooled path: size <= 1MB
+            // pooled path: size <= 1mb
             patch32(code, jbe_pooled);
             // r8 = max(r8, 32)
             emit8(code, 0x49); emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 32);
             emit8(code, 0x73); emit8(code, 0x06); // jae +6
             emit8(code, 0x41); emit8(code, 0xB8); emit32(code, 32); // mov r8d, 32 (6 bytes)
 
-            // bucket r13 = bsr(r8 - 1) - 4  (32->0, 33..64->1, ..., 1M->15)
+            // bucket r13 = bsr(r8 - 1) - 4  (32->0, 33..64->1, ..., 1m->15)
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x48); emit8(code, 0xFF); // lea rcx, [r8-1]
             emit8(code, 0x4C); emit8(code, 0x0F); emit8(code, 0xBD); emit8(code, 0xE9); // bsr r13, rcx
             emit8(code, 0x49); emit8(code, 0x83); emit8(code, 0xED); emit8(code, 0x04); // sub r13, 4
@@ -1039,7 +1039,7 @@ private:
             emit8(code, 0xBB); emit32(code, 32); // mov ebx, 32
             emit8(code, 0x48); emit8(code, 0xD3); emit8(code, 0xE3); // shl rbx, cl (payload_size)
 
-            // Acquire spinlock at heap_state_va (rdi) only if multi_threaded ([rdi+0x18] != 0)
+            // acquire spinlock at heap_state_va (rdi) only if multi_threaded ([rdi+0x18] != 0)
             emit8(code, 0x48); emit8(code, 0xBF); emit64(code, heap_state_va);
             emit8(code, 0x83); emit8(code, 0x7F); emit8(code, 0x18); emit8(code, 0x00); // cmp dword [rdi+0x18], 0
             emit8(code, 0x74); std::size_t skip_alock = code.size(); emit8(code, 0);
@@ -1054,16 +1054,16 @@ private:
             patch8(code, got_lock, "got heap lock");
             patch8(code, skip_alock, "skip alloc lock");
 
-            // Check freelist[r13] at [rdi + 0x20 + r13*8]
+            // check freelist[r13] at [rdi + 0x20 + r13*8]
             emit8(code, 0x4A); emit8(code, 0x8B); emit8(code, 0x44); emit8(code, 0xEF); emit8(code, 0x20); // mov rax, [rdi + r13*8 + 0x20]
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0); // test rax, rax
             emit8(code, 0x74); std::size_t fl_empty = code.size(); emit8(code, 0);
 
-            // Pop from freelist[r13]
+            // pop from freelist[r13]
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x10); // mov rdx, [rax] (next)
             emit8(code, 0x4A); emit8(code, 0x89); emit8(code, 0x54); emit8(code, 0xEF); emit8(code, 0x20); // mov [rdi + r13*8 + 0x20], rdx
             emit8(code, 0xC7); emit8(code, 0x07); emit32(code, 0); // unlock!
-            // If HEAP_ZERO_MEMORY (r12 & 8): zero rbx bytes at rax using rep stosq
+            // if heap_zero_memory (r12 & 8): zero rbx bytes at rax using rep stosq
             emit8(code, 0x41); emit8(code, 0xF6); emit8(code, 0xC4); emit8(code, 0x08); // test r12b, 8
             emit8(code, 0x74); std::size_t no_zero = code.size(); emit8(code, 0);
             emit8(code, 0x50); // push rax
@@ -1076,7 +1076,7 @@ private:
             patch8(code, no_zero, "fl no zero");
             emit8(code, 0xE9); std::size_t jmp_ret_fl = code.size(); emit32(code, 0);
 
-            // Freelist empty -> bump allocate (rbx + 32) from 8MB arena
+            // freelist empty -> bump allocate (rbx + 32) from 8mb arena
             patch8(code, fl_empty, "fl empty");
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC3); emit8(code, 0x20); // add rbx, 32 (total)
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x47); emit8(code, 0x08); // rax = cur
@@ -1084,19 +1084,19 @@ private:
             emit8(code, 0x48); emit8(code, 0x3B); emit8(code, 0x4F); emit8(code, 0x10); // cmp rcx, end
             emit8(code, 0x76); std::size_t fits = code.size(); emit8(code, 0);
 
-            // Refill 8MB arena via SYS_mmap (already zeroed by kernel!)
+            // refill 8mb arena via sys_mmap (already zeroed by kernel!)
             emit8(code, 0x57); // save rdi
             emit8(code, 0x31); emit8(code, 0xFF);
-            emit8(code, 0xBE); emit32(code, 8 * 1024 * 1024); // 8MB
+            emit8(code, 0xBE); emit32(code, 8 * 1024 * 1024); // 8mb
             emit8(code, 0xBA); emit32(code, 3);
             emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22);
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1));
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xC9);
-            emit8(code, 0xB8); emit32(code, 9); // SYS_mmap
+            emit8(code, 0xB8); emit32(code, 9); // sys_mmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x5F); // restore rdi
             emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x90); emit32(code, 8 * 1024 * 1024);
-            emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0x57); emit8(code, 0x10); // end = rax + 8MB
+            emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0x57); emit8(code, 0x10); // end = rax + 8mb
             emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x0C); emit8(code, 0x18); // rcx = rax + total
 
             patch8(code, fits, "arena fits");
@@ -1118,7 +1118,7 @@ private:
             emit8(code, 0xC3);
         }
 
-        // 9. HeapFree(rcx=heap, rdx=flags, r8=ptr) -> O(1) push onto segregated free-list or SYS_munmap
+        // 9. heapfree(rcx=heap, rdx=flags, r8=ptr) -> o(1) push onto segregated free-list or sys_munmap
         std::uint64_t fn_heap_free = addr_here();
         {
             std::uint64_t heap_state_va = IMAGE_BASE + data_rva + HEAP_STATE_OFFSET;
@@ -1128,21 +1128,21 @@ private:
             emit8(code, 0x49); emit8(code, 0x8B); emit8(code, 0x40); emit8(code, 0xE8); // mov rax, [r8-24] (tag)
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 0x01); // cmp rax, 1 (mmap?)
             emit8(code, 0x75); std::size_t not_mmap = code.size(); emit8(code, 0);
-            // Direct munmap path
+            // direct munmap path
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x78); emit8(code, 0xE0); // lea rdi, [r8-32]
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x37); // mov rsi, [rdi]
-            emit8(code, 0xB8); emit32(code, 11); // SYS_munmap
+            emit8(code, 0xB8); emit32(code, 11); // sys_munmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0xEB); std::size_t jmp_done_mmap = code.size(); emit8(code, 0);
 
-            // Pooled path: tag >= 0x100 -> bucket = tag - 0x100
+            // pooled path: tag >= 0x100 -> bucket = tag - 0x100
             patch8(code, not_mmap, "free not mmap");
             emit8(code, 0x48); emit8(code, 0x2D); emit32(code, 0x100); // sub rax, 0x100
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 16); // cmp rax, 16
             emit8(code, 0x73); std::size_t bad_tag = code.size(); emit8(code, 0); // jae done
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xC6); // mov rsi, rax (bucket)
             emit8(code, 0x48); emit8(code, 0xBF); emit64(code, heap_state_va);
-            // Acquire spinlock only if multi_threaded ([rdi+0x18] != 0)
+            // acquire spinlock only if multi_threaded ([rdi+0x18] != 0)
             emit8(code, 0x83); emit8(code, 0x7F); emit8(code, 0x18); emit8(code, 0x00); // cmp dword [rdi+0x18], 0
             emit8(code, 0x74); std::size_t skip_flock = code.size(); emit8(code, 0);
             std::size_t spin_free = code.size();
@@ -1155,7 +1155,7 @@ private:
                 static_cast<std::int64_t>(spin_free) - static_cast<std::int64_t>(code.size() + 1), "free spin")));
             patch8(code, got_flock, "got free lock");
             patch8(code, skip_flock, "skip free lock");
-            // Push r8 onto freelist[rsi]
+            // push r8 onto freelist[rsi]
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x44); emit8(code, 0xF7); emit8(code, 0x20); // mov rax, [rdi+rsi*8+0x20]
             emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0x00); // mov [r8], rax
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0x44); emit8(code, 0xF7); emit8(code, 0x20); // mov [rdi+rsi*8+0x20], r8
@@ -1168,10 +1168,10 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 9b. HeapReAlloc(rcx=heap, rdx=flags, r8=ptr, r9=new_size) -> in-place / SYS_mremap / alloc+copy+free
+        // 9b. heaprealloc(rcx=heap, rdx=flags, r8=ptr, r9=new_size) -> in-place / sys_mremap / alloc+copy+free
         std::uint64_t fn_heap_realloc = addr_here();
         {
-            // If ptr == 0: tail-call HeapAlloc(rcx, rdx, r9)
+            // if ptr == 0: tail-call heapalloc(rcx, rdx, r9)
             emit8(code, 0x4D); emit8(code, 0x85); emit8(code, 0xC0); // test r8, r8
             emit8(code, 0x75); std::size_t non_null = code.size(); emit8(code, 0);
             emit8(code, 0x4D); emit8(code, 0x89); emit8(code, 0xC8); // mov r8, r9
@@ -1179,7 +1179,7 @@ private:
                 static_cast<std::int64_t>(fn_heap_alloc) - static_cast<std::int64_t>(addr_here() + 4), "realloc->alloc"));
             patch8(code, non_null, "realloc non-null");
 
-            // Save Win64 callee-saved regs: rbx, rdi, rsi, r12, r13, r14
+            // save win64 callee-saved regs: rbx, rdi, rsi, r12, r13, r14
             emit8(code, 0x53); // push rbx
             emit8(code, 0x57); // push rdi
             emit8(code, 0x56); // push rsi
@@ -1190,11 +1190,11 @@ private:
             emit8(code, 0x4D); emit8(code, 0x89); emit8(code, 0xCD); // mov r13, r9
             emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD6); // mov r14, rdx
 
-            // Read header: rbx = old_total ([r12-32]), rax = tag ([r12-24])
+            // read header: rbx = old_total ([r12-32]), rax = tag ([r12-24])
             emit8(code, 0x49); emit8(code, 0x8B); emit8(code, 0x5C); emit8(code, 0x24); emit8(code, 0xE0); // mov rbx, [r12-32]
             emit8(code, 0x49); emit8(code, 0x8B); emit8(code, 0x44); emit8(code, 0x24); emit8(code, 0xE8); // mov rax, [r12-24]
 
-            // Fast path: if new_size + 32 <= old_total, return old_ptr in-place!
+            // fast path: if new_size + 32 <= old_total, return old_ptr in-place!
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x4D); emit8(code, 0x20); // lea rcx, [r13+32]
             emit8(code, 0x48); emit8(code, 0x39); emit8(code, 0xD9); // cmp rcx, rbx
             emit8(code, 0x77); std::size_t need_grow = code.size(); emit8(code, 0);
@@ -1202,7 +1202,7 @@ private:
             emit8(code, 0xE9); std::size_t jmp_ret_inplace = code.size(); emit32(code, 0);
 
             patch8(code, need_grow, "realloc grow");
-            // If tag == 1 (direct mmap): zero-copy SYS_mremap(25, r12-32, old_total, align_up(new_size+32, 4096), MREMAP_MAYMOVE=1)
+            // if tag == 1 (direct mmap): zero-copy sys_mremap(25, r12-32, old_total, align_up(new_size+32, 4096), mremap_maymove=1)
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 0x01); // cmp rax, 1
             emit8(code, 0x75); std::size_t not_mmap_ra = code.size(); emit8(code, 0);
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x55); emit8(code, 0x20); // lea rdx, [r13+32]
@@ -1210,9 +1210,9 @@ private:
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xE2); emit32(code, 0xFFFFF000); // rdx = new_total
             emit8(code, 0x49); emit8(code, 0x8D); emit8(code, 0x7C); emit8(code, 0x24); emit8(code, 0xE0); // lea rdi, [r12-32]
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xDE); // mov rsi, rbx (old_total)
-            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 1); // r10 = MREMAP_MAYMOVE
+            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 1); // r10 = mremap_maymove
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD3); // save new_total in rbx
-            emit8(code, 0xB8); emit32(code, 25); // SYS_mremap
+            emit8(code, 0xB8); emit32(code, 25); // sys_mremap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x3D); emit32(code, 0xFFFFF000);
             emit8(code, 0x72); std::size_t mremap_ok = code.size(); emit8(code, 0);
@@ -1224,7 +1224,7 @@ private:
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xC0); emit8(code, 0x20); // return rax + 32
             emit8(code, 0xE9); std::size_t jmp_ret_mremap = code.size(); emit32(code, 0);
 
-            // Pooled grow path: alloc new_size, copy (old_total - 32) bytes, free old_ptr
+            // pooled grow path: alloc new_size, copy (old_total - 32) bytes, free old_ptr
             patch8(code, not_mmap_ra, "realloc pooled");
             emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x28); // shadow + align
             emit8(code, 0x31); emit8(code, 0xC9); // rcx = 0
@@ -1233,13 +1233,13 @@ private:
             emit_call_local(code, static_cast<std::size_t>(fn_heap_alloc - (IMAGE_BASE + TEXT_RVA)), "realloc alloc");
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x74); std::size_t alloc_fail = code.size(); emit8(code, 0);
-            // Copy (old_total - 32) bytes: rax = new_ptr
+            // copy (old_total - 32) bytes: rax = new_ptr
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xC7); // rdi = new_ptr
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xE6); // rsi = old_ptr
             emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x4B); emit8(code, 0xE0); // rcx = old_total - 32
             emit8(code, 0x50); // save new_ptr
             emit8(code, 0xF3); emit8(code, 0xA4); // rep movsb
-            // Free old_ptr
+            // free old_ptr
             emit8(code, 0x31); emit8(code, 0xC9);
             emit8(code, 0x31); emit8(code, 0xD2);
             emit8(code, 0x4D); emit8(code, 0x89); emit8(code, 0xE0); // r8 = old_ptr
@@ -1260,17 +1260,17 @@ private:
             emit8(code, 0xC3);
         }
 
-        // 10. VirtualAlloc(rcx=addr, rdx=size, r8=type, r9=protect) -> SYS_mmap
+        // 10. virtualalloc(rcx=addr, rdx=size, r8=type, r9=protect) -> sys_mmap
         std::uint64_t fn_valloc = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = addr
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD6); // rsi = size
-            emit8(code, 0xBA); emit32(code, 7); // PROT_READ|PROT_WRITE|PROT_EXEC (supports JIT & RW)
-            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // MAP_PRIVATE|MAP_ANONYMOUS
+            emit8(code, 0xBA); emit32(code, 7); // prot_read|prot_write|prot_exec (supports jit & rw)
+            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // map_private|map_anonymous
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1));
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xC9);
-            emit8(code, 0xB8); emit32(code, 9); // SYS_mmap
+            emit8(code, 0xB8); emit32(code, 9); // sys_mmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x3D); emit32(code, 0xFFFFF000);
             emit8(code, 0x72); emit8(code, 0x02);
@@ -1278,7 +1278,7 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 11. VirtualFree(rcx=addr, rdx=size, r8=type) -> SYS_munmap
+        // 11. virtualfree(rcx=addr, rdx=size, r8=type) -> sys_munmap
         std::uint64_t fn_vfree = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
@@ -1287,62 +1287,62 @@ private:
             emit8(code, 0xBA); emit32(code, 4096);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = addr
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD6); // rsi = size
-            emit8(code, 0xB8); emit32(code, 11); // SYS_munmap
+            emit8(code, 0xB8); emit32(code, 11); // sys_munmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 12. VirtualProtect(rcx=addr, rdx=size, r8=new_prot, r9=old_prot_ptr) -> SYS_mprotect
+        // 12. virtualprotect(rcx=addr, rdx=size, r8=new_prot, r9=old_prot_ptr) -> sys_mprotect
         std::uint64_t fn_vprot = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
-            // Write dummy old_prot (0x40 = PAGE_EXECUTE_READWRITE) if r9 != 0
+            // write dummy old_prot (0x40 = page_execute_readwrite) if r9 != 0
             emit8(code, 0x4D); emit8(code, 0x85); emit8(code, 0xC9);
             emit8(code, 0x74); emit8(code, 0x07);
             emit8(code, 0x41); emit8(code, 0xC7); emit8(code, 0x01); emit32(code, 0x40);
-            // Page-align addr down and add offset to size
+            // page-align addr down and add offset to size
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = addr
-            emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xE7); emit32(code, 0xFFFFF000); // rdi &= ~0xFFF
+            emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xE7); emit32(code, 0xFFFFF000); // rdi &= ~0xfff
             emit8(code, 0x48); emit8(code, 0x29); emit8(code, 0xF9); // rcx = addr - rdi
             emit8(code, 0x48); emit8(code, 0x8D); emit8(code, 0x34); emit8(code, 0x0A); // rsi = size + offset
-            emit8(code, 0xBA); emit32(code, 7); // PROT_READ|PROT_WRITE|PROT_EXEC
-            emit8(code, 0xB8); emit32(code, 10); // SYS_mprotect
+            emit8(code, 0xBA); emit32(code, 7); // prot_read|prot_write|prot_exec
+            emit8(code, 0xB8); emit32(code, 10); // sys_mprotect
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 13. CreateFileA(rcx=path, rdx=access, r8=share, r9=sec, [rsp+0x28]=disp) -> SYS_openat(257, -100, path, flags, 0644)
+        // 13. createfilea(rcx=path, rdx=access, r8=share, r9=sec, [rsp+0x28]=disp) -> sys_openat(257, -100, path, flags, 0644)
         std::uint64_t fn_create_file = addr_here();
         {
-            // Note: on entry, [rsp+0x28] is disp (5th arg). After push rdi; push rsi (+16), it's [rsp+0x38].
+            // note: on entry, [rsp+0x28] is disp (5th arg). after push rdi; push rsi (+16), it's [rsp+0x38].
             emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCE); // rsi = path (rcx)
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x44); emit8(code, 0x24); emit8(code, 0x38); // rax = disp
-            // disp == 3 (OPEN_EXISTING) -> O_RDONLY (0); else O_WRONLY|O_CREAT|O_TRUNC (0x241)
-            emit8(code, 0x31); emit8(code, 0xD2); // edx = 0 (O_RDONLY)
+            // disp == 3 (open_existing) -> o_rdonly (0); else o_wronly|o_creat|o_trunc (0x241)
+            emit8(code, 0x31); emit8(code, 0xD2); // edx = 0 (o_rdonly)
             emit8(code, 0x83); emit8(code, 0xF8); emit8(code, 0x03);
             emit8(code, 0x74); emit8(code, 0x05);
-            emit8(code, 0xBA); emit32(code, 0x241); // O_WRONLY|O_CREAT|O_TRUNC
-            emit8(code, 0x48); emit8(code, 0xC7); emit8(code, 0xC7); emit32(code, static_cast<std::uint32_t>(-100)); // AT_FDCWD
+            emit8(code, 0xBA); emit32(code, 0x241); // o_wronly|o_creat|o_trunc
+            emit8(code, 0x48); emit8(code, 0xC7); emit8(code, 0xC7); emit32(code, static_cast<std::uint32_t>(-100)); // at_fdcwd
             emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0644); // mode = 0644
-            emit8(code, 0xB8); emit32(code, 257); // SYS_openat
+            emit8(code, 0xB8); emit32(code, 257); // sys_openat
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0); // test rax, rax
             emit8(code, 0x79); emit8(code, 0x07); // jns ok
-            emit8(code, 0x48); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1)); // INVALID_HANDLE_VALUE
+            emit8(code, 0x48); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1)); // invalid_handle_value
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 14. GetFileSize(rcx=fd, rdx=high_ptr) -> SYS_fstat(5, fd, &st) -> st.st_size ([rsp+48])
+        // 14. getfilesize(rcx=fd, rdx=high_ptr) -> sys_fstat(5, fd, &st) -> st.st_size ([rsp+48])
         std::uint64_t fn_get_file_size = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xEC); emit32(code, 0xA0); // 160 bytes for struct stat
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = fd
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE6); // rsi = rsp
-            emit8(code, 0xB8); emit32(code, 5); // SYS_fstat
+            emit8(code, 0xB8); emit32(code, 5); // sys_fstat
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x78); std::size_t err = code.size(); emit8(code, 0);
@@ -1355,14 +1355,14 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 15. ReadFile(rcx=fd, rdx=buf, r8=len, r9=bytes_read_ptr) -> SYS_read(0)
+        // 15. readfile(rcx=fd, rdx=buf, r8=len, r9=bytes_read_ptr) -> sys_read(0)
         std::uint64_t fn_read_file = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = fd
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD6); // rsi = buf
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xC2); // rdx = len
-            emit8(code, 0x31); emit8(code, 0xC0); // SYS_read = 0
+            emit8(code, 0x31); emit8(code, 0xC0); // sys_read = 0
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x78); std::size_t fail = code.size(); emit8(code, 0);
@@ -1376,14 +1376,14 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 16. WriteFile / WriteConsoleA(rcx=fd, rdx=buf, r8=len, r9=bytes_written_ptr) -> SYS_write(1)
+        // 16. writefile / writeconsolea(rcx=fd, rdx=buf, r8=len, r9=bytes_written_ptr) -> sys_write(1)
         std::uint64_t fn_write_file = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = fd
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD6); // rsi = buf
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xC2); // rdx = len
-            emit8(code, 0xB8); emit32(code, 1); // SYS_write = 1
+            emit8(code, 0xB8); emit32(code, 1); // sys_write = 1
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x78); std::size_t fail = code.size(); emit8(code, 0);
@@ -1397,21 +1397,21 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 17. CloseHandle(rcx=handle) -> if 0 <= rcx < 0x10000: SYS_close(3); else no-op
+        // 17. closehandle(rcx=handle) -> if 0 <= rcx < 0x10000: sys_close(3); else no-op
         std::uint64_t fn_close_handle = addr_here();
         {
             emit8(code, 0x57);
             emit8(code, 0x48); emit8(code, 0x81); emit8(code, 0xF9); emit32(code, 0x10000);
             emit8(code, 0x73); std::size_t skip = code.size(); emit8(code, 0);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = fd
-            emit8(code, 0xB8); emit32(code, 3); // SYS_close
+            emit8(code, 0xB8); emit32(code, 3); // sys_close
             emit8(code, 0x0F); emit8(code, 0x05);
             patch8(code, skip, "close non-fd");
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 18. GetSystemInfo(rcx=sysinfo_ptr) -> SYS_sched_getaffinity(204, 0, 128, mask) -> popcnt -> [rcx+32]
+        // 18. getsysteminfo(rcx=sysinfo_ptr) -> sys_sched_getaffinity(204, 0, 128, mask) -> popcnt -> [rcx+32]
         std::uint64_t fn_get_sysinfo = addr_here();
         {
             emit8(code, 0x53); emit8(code, 0x57); emit8(code, 0x56);
@@ -1420,9 +1420,9 @@ private:
             emit8(code, 0x31); emit8(code, 0xFF); // rdi = 0 (self)
             emit8(code, 0xBE); emit32(code, 128); // rsi = 128
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE2); // rdx = rsp
-            emit8(code, 0xB8); emit32(code, 204); // SYS_sched_getaffinity
+            emit8(code, 0xB8); emit32(code, 204); // sys_sched_getaffinity
             emit8(code, 0x0F); emit8(code, 0x05);
-            // Count set bits across returned bytes (or default 4 on error)
+            // count set bits across returned bytes (or default 4 on error)
             emit8(code, 0x31); emit8(code, 0xC9); // ecx = total_cpus = 0
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x7E); std::size_t fallback = code.size(); emit8(code, 0);
@@ -1453,7 +1453,7 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0x5B); emit8(code, 0xC3);
         }
 
-        // 19. CreateEventA(rcx=sec, rdx=manual_reset, r8=init_state, r9=name) -> 16-byte event {state, manual_reset}
+        // 19. createeventa(rcx=sec, rdx=manual_reset, r8=init_state, r9=name) -> 16-byte event {state, manual_reset}
         std::uint64_t fn_create_event = addr_here();
         {
             emit8(code, 0x53); emit8(code, 0x56);
@@ -1470,7 +1470,7 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5B); emit8(code, 0xC3);
         }
 
-        // 20. SetEvent(rcx=evt_ptr) -> state = 1; SYS_futex(202, rcx, FUTEX_WAKE=1, 0x7FFFFFFF)
+        // 20. setevent(rcx=evt_ptr) -> state = 1; sys_futex(202, rcx, futex_wake=1, 0x7fffffff)
         std::uint64_t fn_set_event = addr_here();
         {
             emit8(code, 0x57); emit8(code, 0x56);
@@ -1479,16 +1479,16 @@ private:
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x87); emit8(code, 0x01); // xchg [rcx], eax (full barrier)
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xCF); // rdi = evt_ptr
-            emit8(code, 0xBE); emit32(code, 1); // FUTEX_WAKE
+            emit8(code, 0xBE); emit32(code, 1); // futex_wake
             emit8(code, 0xBA); emit32(code, 0x7FFFFFFF);
-            emit8(code, 0xB8); emit32(code, 202); // SYS_futex
+            emit8(code, 0xB8); emit32(code, 202); // sys_futex
             emit8(code, 0x0F); emit8(code, 0x05);
             patch8(code, jz_null, "set_event null");
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // 21. WaitForSingleObject(rcx=handle, rdx=timeout_ms) -> futex wait on [rcx] != 0
+        // 21. waitforsingleobject(rcx=handle, rdx=timeout_ms) -> futex wait on [rcx] != 0
         std::uint64_t fn_wait_single = addr_here();
         {
             emit8(code, 0x53); emit8(code, 0x57); emit8(code, 0x56);
@@ -1499,7 +1499,7 @@ private:
             emit8(code, 0x8B); emit8(code, 0x03); // mov eax, [rbx]
             emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x74); std::size_t do_sleep = code.size(); emit8(code, 0);
-            // If manual_reset == 0 ([rbx+4] == 0), atomically reset 1 -> 0
+            // if manual_reset == 0 ([rbx+4] == 0), atomically reset 1 -> 0
             emit8(code, 0x83); emit8(code, 0x7B); emit8(code, 0x04); emit8(code, 0x00);
             emit8(code, 0x75); std::size_t done_manual = code.size(); emit8(code, 0);
             emit8(code, 0x31); emit8(code, 0xC9); // ecx = 0
@@ -1511,10 +1511,10 @@ private:
 
             patch8(code, do_sleep, "futex wait");
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xDF); // rdi = rbx
-            emit8(code, 0x31); emit8(code, 0xF6); // rsi = FUTEX_WAIT (0)
+            emit8(code, 0x31); emit8(code, 0xF6); // rsi = futex_wait (0)
             emit8(code, 0x31); emit8(code, 0xD2); // rdx = 0 (expected val)
-            emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xD2); // r10 = NULL (infinite)
-            emit8(code, 0xB8); emit32(code, 202); // SYS_futex
+            emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xD2); // r10 = null (infinite)
+            emit8(code, 0xB8); emit32(code, 202); // sys_futex
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0xEB);
             emit8(code, static_cast<std::uint8_t>(checked_rel8(
@@ -1523,11 +1523,11 @@ private:
             patch8(code, jz_null, "wait null");
             patch8(code, done_manual, "wait manual");
             patch8(code, done_auto, "wait auto");
-            emit8(code, 0x31); emit8(code, 0xC0); // WAIT_OBJECT_0 = 0
+            emit8(code, 0x31); emit8(code, 0xC0); // wait_object_0 = 0
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0x5B); emit8(code, 0xC3);
         }
 
-        // 22. WaitForMultipleObjects(rcx=count, rdx=handles_arr, r8=wait_all, r9=timeout)
+        // 22. waitformultipleobjects(rcx=count, rdx=handles_arr, r8=wait_all, r9=timeout)
         std::uint64_t fn_wait_multi = addr_here();
         {
             emit8(code, 0x53); emit8(code, 0x56); emit8(code, 0x57);
@@ -1551,24 +1551,24 @@ private:
             emit8(code, 0x5F); emit8(code, 0x5E); emit8(code, 0x5B); emit8(code, 0xC3);
         }
 
-        // 23. CreateThread(rcx=sec, rdx=stack, r8=start_fn, r9=param) -> SYS_clone(56)
+        // 23. createthread(rcx=sec, rdx=stack, r8=start_fn, r9=param) -> sys_clone(56)
         std::uint64_t fn_create_thread = addr_here();
         {
             emit8(code, 0x53); emit8(code, 0x57); emit8(code, 0x56);
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xC3); // rbx = start_fn (r8)
             emit8(code, 0x4C); emit8(code, 0x89); emit8(code, 0xCE); // rsi = param (r9)
-            // mmap 1MB stack
+            // mmap 1mb stack
             emit8(code, 0x56); // save param
             emit8(code, 0x31); emit8(code, 0xFF); // rdi = 0
-            emit8(code, 0xBE); emit32(code, 1024 * 1024); // rsi = 1MB
-            emit8(code, 0xBA); emit32(code, 3); // PROT_READ|PROT_WRITE
-            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // MAP_PRIVATE|MAP_ANONYMOUS
+            emit8(code, 0xBE); emit32(code, 1024 * 1024); // rsi = 1mb
+            emit8(code, 0xBA); emit32(code, 3); // prot_read|prot_write
+            emit8(code, 0x41); emit8(code, 0xBA); emit32(code, 0x22); // map_private|map_anonymous
             emit8(code, 0x49); emit8(code, 0xC7); emit8(code, 0xC0); emit32(code, static_cast<std::uint32_t>(-1));
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xC9);
-            emit8(code, 0xB8); emit32(code, 9); // SYS_mmap
+            emit8(code, 0xB8); emit32(code, 9); // sys_mmap
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x5E); // restore rsi = param
-            // tcb = stack_base + 1MB - 64 (16-byte aligned)
+            // tcb = stack_base + 1mb - 64 (16-byte aligned)
             emit8(code, 0x48); emit8(code, 0x05); emit32(code, 1024 * 1024 - 64); // rax = tcb
             emit8(code, 0xC7); emit8(code, 0x00); emit32(code, 0); // [tcb+0] = done_futex = 0
             emit8(code, 0xC7); emit8(code, 0x40); emit8(code, 0x04); emit32(code, 1); // [tcb+4] = manual_reset = 1
@@ -1576,27 +1576,27 @@ private:
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0x70); emit8(code, 0x10); // [tcb+16] = param
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xC3); // rbx = tcb
 
-            // Mark heap allocator multi-threaded before spawning worker
+            // mark heap allocator multi-threaded before spawning worker
             {
                 std::uint64_t mt_flag_va = IMAGE_BASE + data_rva + HEAP_STATE_OFFSET + 0x18;
                 emit8(code, 0x48); emit8(code, 0xB8); emit64(code, mt_flag_va); // mov rax, mt_flag_va
                 emit8(code, 0xC7); emit8(code, 0x00); emit32(code, 1); // mov dword [rax], 1
             }
-            // SYS_clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD = 0x10F00, child_stack=tcb, 0, 0, 0)
+            // sys_clone(clone_vm|clone_fs|clone_files|clone_sighand|clone_thread = 0x10f00, child_stack=tcb, 0, 0, 0)
             emit8(code, 0xBF); emit32(code, 0x00010F00);
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xDE); // rsi = tcb
             emit8(code, 0x31); emit8(code, 0xD2);
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xD2);
             emit8(code, 0x45); emit8(code, 0x31); emit8(code, 0xC0);
-            emit8(code, 0xB8); emit32(code, 56); // SYS_clone
+            emit8(code, 0xB8); emit32(code, 56); // sys_clone
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xC0);
             emit8(code, 0x74); std::size_t is_child = code.size(); emit8(code, 0);
-            // Parent: return tcb (rbx)
+            // parent: return tcb (rbx)
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xD8);
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0x5B); emit8(code, 0xC3);
 
-            // Child: rsp == tcb! Call start_fn(param), signal done_futex, SYS_exit(60)
+            // child: rsp == tcb! call start_fn(param), signal done_futex, sys_exit(60)
             patch8(code, is_child, "clone child");
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x4C); emit8(code, 0x24); emit8(code, 0x10); // rcx = param
             emit8(code, 0x48); emit8(code, 0x8B); emit8(code, 0x44); emit8(code, 0x24); emit8(code, 0x08); // rax = start_fn
@@ -1606,35 +1606,35 @@ private:
             emit8(code, 0xB8); emit32(code, 1);
             emit8(code, 0x87); emit8(code, 0x04); emit8(code, 0x24); // xchg [rsp], eax (done=1)
             emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE7); // rdi = tcb
-            emit8(code, 0xBE); emit32(code, 1); // FUTEX_WAKE
+            emit8(code, 0xBE); emit32(code, 1); // futex_wake
             emit8(code, 0xBA); emit32(code, 0x7FFFFFFF);
-            emit8(code, 0xB8); emit32(code, 202); // SYS_futex
+            emit8(code, 0xB8); emit32(code, 202); // sys_futex
             emit8(code, 0x0F); emit8(code, 0x05);
             emit8(code, 0x31); emit8(code, 0xFF);
-            emit8(code, 0xB8); emit32(code, 60); // SYS_exit (thread only!)
+            emit8(code, 0xB8); emit32(code, 60); // sys_exit (thread only!)
             emit8(code, 0x0F); emit8(code, 0x05);
         }
 
-        // 24. AddVectoredExceptionHandler -> installs Linux signal handlers
+        // 24. addvectoredexceptionhandler -> installs linux signal handlers
         std::uint64_t fn_add_veh = addr_here();
         emit_install_signal_handlers(code);
 
-        // 25. RaiseException(rcx=code) -> triggers SIGSEGV via null read (caught by healing handler)
+        // 25. raiseexception(rcx=code) -> triggers sigsegv via null read (caught by healing handler)
         std::uint64_t fn_raise_ex = addr_here();
         emit8(code, 0x31); emit8(code, 0xC0); // xor eax, eax
-        emit8(code, 0x8B); emit8(code, 0x00); // mov eax, [rax] (SIGSEGV)
+        emit8(code, 0x8B); emit8(code, 0x00); // mov eax, [rax] (sigsegv)
         emit8(code, 0xC3);
 
-        // 26. GetCurrentThreadId() -> SYS_gettid(186)
+        // 26. getcurrentthreadid() -> sys_gettid(186)
         std::uint64_t fn_get_tid = addr_here();
-        emit8(code, 0xB8); emit32(code, 186); // SYS_gettid
+        emit8(code, 0xB8); emit32(code, 186); // sys_gettid
         emit8(code, 0x0F); emit8(code, 0x05);
         emit8(code, 0xC3);
 
-        // 27. LocalAlloc(rcx=flags, rdx=bytes) -> HeapAlloc(1, 8, rdx)
+        // 27. localalloc(rcx=flags, rdx=bytes) -> heapalloc(1, 8, rdx)
         std::uint64_t fn_local_alloc = addr_here();
         emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD0); // mov r8, rdx
-        emit8(code, 0xBA); emit32(code, 8);                      // mov edx, HEAP_ZERO_MEMORY
+        emit8(code, 0xBA); emit32(code, 8);                      // mov edx, heap_zero_memory
         emit8(code, 0xB9); emit32(code, 1);                      // mov ecx, 1
         {
             std::int32_t rel = checked_rel32(
@@ -1642,7 +1642,7 @@ private:
             emit8(code, 0xE9); emit32(code, static_cast<std::uint32_t>(rel));
         }
 
-        // 28. LocalFree(rcx=ptr) -> HeapFree(1, 0, rcx); return 0
+        // 28. localfree(rcx=ptr) -> heapfree(1, 0, rcx); return 0
         std::uint64_t fn_local_free = addr_here();
         emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xC8); // mov r8, rcx
         emit8(code, 0x31); emit8(code, 0xD2);                    // xor edx, edx
@@ -1652,13 +1652,13 @@ private:
                 static_cast<std::int64_t>(fn_heap_free) - static_cast<std::int64_t>(addr_here() + 5), "local free call");
             emit8(code, 0xE8); emit32(code, static_cast<std::uint32_t>(rel));
         }
-        emit8(code, 0x31); emit8(code, 0xC0); // return 0 (NULL = success for LocalFree)
+        emit8(code, 0x31); emit8(code, 0xC0); // return 0 (null = success for localfree)
         emit8(code, 0xC3);
 
-        // 29. GetProcAddress(rcx=module, rdx=name) -> resolves standard Win32 compat shims
+        // 29. getprocaddress(rcx=module, rdx=name) -> resolves standard win32 compat shims
         std::uint64_t fn_get_proc = addr_here();
         {
-            // Compare null-terminated rdx against known kernel32 function names
+            // compare null-terminated rdx against known kernel32 function names
             emit8(code, 0x57); emit8(code, 0x56); // push rdi; push rsi
             emit8(code, 0x48); emit8(code, 0x85); emit8(code, 0xD2); // test rdx, rdx
             emit8(code, 0x0F); emit8(code, 0x84); std::size_t jz_null = code.size(); emit32(code, 0);
@@ -1714,7 +1714,7 @@ private:
             emit8(code, 0x5E); emit8(code, 0x5F); emit8(code, 0xC3);
         }
 
-        // Populate all 32 slots
+        // populate all 32 slots
         shim_addrs.fill(stub_ret0);
         shim_addrs[iat_idx::CreateThread] = fn_create_thread;
         shim_addrs[iat_idx::AllocConsole] = stub_ret1;
@@ -1763,15 +1763,15 @@ private:
         std::vector<std::uint8_t> code;
         std::size_t user_code_offset = layout.startup_code_size;
 
-        // === _start (0x00 .. ENTRY_SIZE) ===
-        // On Linux x86-64, _start enters with RSP 16-byte aligned.
-        // Push rbp -> RSP is 8 mod 16; sub rsp, 0x28 -> RSP is 0 mod 16 before CALL!
+        // _start (0x00 .. entry_size)
+        // on linux x86-64, _start enters with rsp 16-byte aligned.
+        // push rbp -> rsp is 8 mod 16; sub rsp, 0x28 -> rsp is 0 mod 16 before call!
         emit8(code, 0x55);                                                 // push rbp
         emit8(code, 0x48); emit8(code, 0x89); emit8(code, 0xE5);           // mov rbp, rsp
         emit8(code, 0x48); emit8(code, 0x83); emit8(code, 0xEC); emit8(code, 0x28); // sub rsp, 0x28
 
         if (healing_mode != ast::HealingMode::Off) {
-            // call [rip + AddVectoredExceptionHandler slot in .data]
+            // call [rip + addvectoredexceptionhandler slot in .data]
             std::size_t rip_rva = TEXT_RVA + code.size() + 6;
             std::size_t veh_iat = data_rva + iat::AddVectoredExceptionHandler;
             std::int32_t veh_rel = checked_rel32(
@@ -1786,38 +1786,38 @@ private:
 
         // exit_group(al)
         emit8(code, 0x0F); emit8(code, 0xB6); emit8(code, 0xF8); // movzx edi, al
-        emit8(code, 0xB8); emit32(code, 231);                     // mov eax, 231 (SYS_exit_group)
+        emit8(code, 0xB8); emit32(code, 231);                     // mov eax, 231 (sys_exit_group)
         emit8(code, 0x0F); emit8(code, 0x05);                     // syscall
         emit8(code, 0xCC);
         if (code.size() > ENTRY_SIZE) fail_slot_overflow("ELF _start", code.size(), ENTRY_SIZE);
         while (code.size() < PRINT_OFFSET) emit8(code, 0xCC);
 
-        // === print_impl ===
+        // print_impl
         std::size_t print_start = code.size();
         build_print_impl(code);
         if (code.size() - print_start > PRINT_SIZE) fail_slot_overflow("ELF print_impl", code.size() - print_start, PRINT_SIZE);
         while (code.size() < SET_TITLE_OFFSET) emit8(code, 0xCC);
 
-        // === set_title_impl ===
+        // set_title_impl
         emit8(code, 0xC3);
         while (code.size() < ALLOC_CONSOLE_OFFSET) emit8(code, 0xCC);
 
-        // === alloc_console_impl ===
+        // alloc_console_impl
         emit8(code, 0xB8); emit32(code, 1); emit8(code, 0xC3);
         while (code.size() < PRINT_HEX_OFFSET) emit8(code, 0xCC);
 
-        // === print_hex_impl ===
+        // print_hex_impl
         std::size_t hex_start = code.size();
         build_print_hex_impl(code);
         if (code.size() - hex_start > PRINT_HEX_SIZE) fail_slot_overflow("ELF print_hex_impl", code.size() - hex_start, PRINT_HEX_SIZE);
         while (code.size() < CRASH_HANDLER_OFFSET) emit8(code, 0xCC);
 
-        // === crash handler (Linux signal handler + auto-healing) ===
+        // crash handler (linux signal handler + auto-healing)
         std::size_t crash_start = code.size();
         if (healing_mode != ast::HealingMode::Off) {
             build_crash_handler(code, user_code_offset, user_code.size(), srcmap_rva, src_rva, data_rva, healing_mode);
         } else {
-            // Release mode minimal stub
+            // release mode minimal stub
             emit8(code, 0xEB); emit8(code, 0x07);
             emit8(code, 0xB8); emit32(code, 15);
             emit8(code, 0x0F); emit8(code, 0x05);
@@ -1829,7 +1829,7 @@ private:
         }
         while (code.size() < layout.rt_shims_offset) emit8(code, 0xCC);
 
-        // === Linux syscall runtime shims ===
+        // linux syscall runtime shims
         std::size_t shims_start = code.size();
         build_runtime_shims(code, data_rva, shim_addrs);
         if (code.size() - shims_start > layout.rt_shims_size) {
@@ -1837,7 +1837,7 @@ private:
         }
         while (code.size() < user_code_offset) emit8(code, 0xCC);
 
-        // === user code ===
+        // user code
         code.insert(code.end(), user_code.begin(), user_code.end());
         return code;
     }
@@ -1845,4 +1845,4 @@ private:
 
 } // namespace sable::elf
 
-#endif // SABLE_BACKEND_LINUX
+#endif // sable_backend_linux
