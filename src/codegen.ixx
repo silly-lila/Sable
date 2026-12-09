@@ -2246,8 +2246,13 @@ private:
                     emit_.buffer().emit8(0xB7);
                     emit_.buffer().emit8(0x00);  // movzx eax, word [rax]
                     return true;
-                case PrimitiveType::U32:
                 case PrimitiveType::F32:
+                    // movss xmm0, [rax]; cvtss2sd xmm0, xmm0; movq rax, xmm0
+                    emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x00);
+                    emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5A); emit_.buffer().emit8(0xC0);
+                    emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x7E); emit_.buffer().emit8(0xC0);
+                    return true;
+                case PrimitiveType::U32:
                 case PrimitiveType::Char:
                     emit_.buffer().emit8(0x8B);
                     emit_.buffer().emit8(0x00);  // mov eax, [rax]
@@ -2300,9 +2305,14 @@ private:
                     emit_.buffer().emit8(0x89);
                     emit_.buffer().emit8(0x01);  // mov [rcx], ax
                     return true;
+                case PrimitiveType::F32:
+                    // movq xmm0, rax; cvtsd2ss xmm0, xmm0; movss [rcx], xmm0
+                    emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6E); emit_.buffer().emit8(0xC0);
+                    emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5A); emit_.buffer().emit8(0xC0);
+                    emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x11); emit_.buffer().emit8(0x01);
+                    return true;
                 case PrimitiveType::I32:
                 case PrimitiveType::U32:
-                case PrimitiveType::F32:
                 case PrimitiveType::Char:
                     emit_.buffer().emit8(0x89);
                     emit_.buffer().emit8(0x01);  // mov [rcx], eax
@@ -3978,12 +3988,24 @@ private:
                 emit_.mov_store(x64::Reg::RBP, sym.stack_offset, x64::Reg::RAX);
             }
             
+            Scope* prev_method_root = function_root_scope_;
+            function_root_scope_ = current_scope_;
             // Generate body
             if (!generate_stmt_list(method.body)) {
+                function_root_scope_ = prev_method_root;
                 has_current_function_return_type_ = false;
                 pop_scope();
                 return false;
             }
+            if (!suite_guarantees_return(method.body)) {
+                if (!emit_defers_for_scope(current_scope_)) {
+                    function_root_scope_ = prev_method_root;
+                    has_current_function_return_type_ = false;
+                    pop_scope();
+                    return false;
+                }
+            }
+            function_root_scope_ = prev_method_root;
 
             if (!patch_scope_frame(frame_patch, scope_mark)) {
                 has_current_function_return_type_ = false;
@@ -10302,13 +10324,22 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // Body (with new scope)
         push_scope();
+        loop_defer_roots_.push_back(current_scope_);
         while_loop_depth_++;
         if (!generate_stmt_list(while_stmt.body)) {
             while_loop_depth_--;
+            loop_defer_roots_.pop_back();
+            pop_scope();
+            return false;
+        }
+        if (!emit_defers_for_scope(current_scope_)) {
+            while_loop_depth_--;
+            loop_defer_roots_.pop_back();
             pop_scope();
             return false;
         }
         while_loop_depth_--;
+        loop_defer_roots_.pop_back();
         pop_scope();
 
         // continue target = loop_start (re-evaluate condition)
@@ -10332,14 +10363,22 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
     [[nodiscard]] bool generate_loop(const ast::LoopStmt& loop_stmt) {
         push_scope();
+        loop_defer_roots_.push_back(current_scope_);
         break_patches_.push_back({});
         continue_patches_.push_back({});
         std::size_t loop_start = emit_.buffer().pos();
 
         if (!generate_stmt_list(loop_stmt.body)) {
+            loop_defer_roots_.pop_back();
             pop_scope();
             return false;
         }
+        if (!emit_defers_for_scope(current_scope_)) {
+            loop_defer_roots_.pop_back();
+            pop_scope();
+            return false;
+        }
+        loop_defer_roots_.pop_back();
 
         // continue target = loop_start
         patch_jumps_to(continue_patches_.back(), loop_start);
@@ -11289,11 +11328,14 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
         }
 
+        auto cond_ty = infer_expr_type(condition);
+        bool cond_is_float = cond_ty && cond_ty->is_float();
         if (can_generate_pure_expr(condition)) {
             auto cond_reg = pick_scratch_reg();
             if (!cond_reg) return false;
             if (!generate_pure_expr_into(condition, *cond_reg)) return false;
-            emit_.test(*cond_reg, *cond_reg);
+            if (cond_is_float) emit_.add(*cond_reg, *cond_reg);
+            else emit_.test(*cond_reg, *cond_reg);
         } else {
             if (!generate_expr(condition)) return false;
             emit_.test(x64::Reg::RAX, x64::Reg::RAX);
@@ -12220,10 +12262,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     }
                     return true;
                 }
-                case Op::Not:
-                    emit_.test(dst, dst);
+                case Op::Not: {
+                    auto op_type = infer_expr_type(*un->operand);
+                    if (op_type && op_type->is_float()) {
+                        // +0.0 (0) and -0.0 (0x8000000000000000) both produce ZF=1 under add x, x
+                        emit_.add(dst, dst);
+                    } else {
+                        emit_.test(dst, dst);
+                    }
                     emit_bool_result(x64::Emitter::CC_E, dst);
                     return true;
+                }
                 case Op::BitNot:
                     emit_.not_(dst);
                     return true;
@@ -13884,6 +13933,48 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return false;
     }
 
+    [[nodiscard]] bool emit_compound_op_rax(ast::BinaryExpr::Op op, x64::Reg rhs_reg, const Type& target_type) {
+        using Op = ast::BinaryExpr::Op;
+        if (target_type.is_float()) {
+            switch (op) {
+                case Op::AddAssign: emit_sse_scalar_double_op(x64::Reg::RAX, rhs_reg, 0x58); return true;
+                case Op::SubAssign: emit_sse_scalar_double_op(x64::Reg::RAX, rhs_reg, 0x5C); return true;
+                case Op::MulAssign: emit_sse_scalar_double_op(x64::Reg::RAX, rhs_reg, 0x59); return true;
+                case Op::DivAssign: emit_sse_scalar_double_op(x64::Reg::RAX, rhs_reg, 0x5E); return true;
+                default: error("unsupported float compound assignment operator"); return false;
+            }
+        }
+        bool is_unsigned = false;
+        if (auto* p = std::get_if<PrimitiveType>(&target_type.kind)) {
+            is_unsigned = (*p == PrimitiveType::U8 || *p == PrimitiveType::U16 ||
+                           *p == PrimitiveType::U32 || *p == PrimitiveType::U64 ||
+                           *p == PrimitiveType::U128 || *p == PrimitiveType::Ptr);
+        } else if (std::holds_alternative<PointerType>(target_type.kind)) {
+            is_unsigned = true;
+        }
+        switch (op) {
+            case Op::AddAssign: emit_.add(x64::Reg::RAX, rhs_reg); break;
+            case Op::SubAssign: emit_.sub(x64::Reg::RAX, rhs_reg); break;
+            case Op::MulAssign: emit_.imul(x64::Reg::RAX, rhs_reg); break;
+            case Op::DivAssign:
+                if (is_unsigned) { emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX); emit_.div(rhs_reg); }
+                else { emit_.cqo(); emit_.idiv(rhs_reg); }
+                break;
+            case Op::ModAssign:
+                if (is_unsigned) { emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX); emit_.div(rhs_reg); }
+                else { emit_.cqo(); emit_.idiv(rhs_reg); }
+                emit_.mov(x64::Reg::RAX, x64::Reg::RDX);
+                break;
+            default:
+                error("unsupported compound assignment operator");
+                return false;
+        }
+        if (!target_type.is_float()) {
+            emit_truncate_or_extend_rax(target_type);
+        }
+        return true;
+    }
+
     [[nodiscard]] bool generate_compound_assign(const ast::BinaryExpr& bin) {
         using Op = ast::BinaryExpr::Op;
         
@@ -13970,15 +14061,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 emit_.pop(x64::Reg::R10);
                 emit_.pop(*rhs_reg);
 
-                switch (bin.op) {
-                    case Op::AddAssign: emit_.add(x64::Reg::RAX, *rhs_reg); break;
-                    case Op::SubAssign: emit_.sub(x64::Reg::RAX, *rhs_reg); break;
-                    case Op::MulAssign: emit_.imul(x64::Reg::RAX, *rhs_reg); break;
-                    case Op::DivAssign: emit_.cqo(); emit_.idiv(*rhs_reg); break;
-                    case Op::ModAssign: emit_.cqo(); emit_.idiv(*rhs_reg); emit_.mov(x64::Reg::RAX, x64::Reg::RDX); break;
-                    default: error("unsupported compound op"); return false;
-                }
-                if (!emit_coerce_rax_to_type(*field_type)) {
+                if (!emit_compound_op_rax(bin.op, *rhs_reg, *field_type)) {
+                    if (save_rcx) emit_.pop(x64::Reg::RCX);
                     return false;
                 }
                 emit_.mov(x64::Reg::RCX, x64::Reg::R10);
@@ -14017,15 +14101,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             emit_.pop(*rhs_reg);
             
             // apply op
-            switch (bin.op) {
-                case Op::AddAssign: emit_.add(x64::Reg::RAX, *rhs_reg); break;
-                case Op::SubAssign: emit_.sub(x64::Reg::RAX, *rhs_reg); break;
-                case Op::MulAssign: emit_.imul(x64::Reg::RAX, *rhs_reg); break;
-                case Op::DivAssign: emit_.cqo(); emit_.idiv(*rhs_reg); break;
-                case Op::ModAssign: emit_.cqo(); emit_.idiv(*rhs_reg); emit_.mov(x64::Reg::RAX, x64::Reg::RDX); break;
-                default: error("unsupported compound op"); return false;
-            }
-            if (!emit_coerce_rax_to_type(*field_type)) {
+            if (!emit_compound_op_rax(bin.op, *rhs_reg, *field_type)) {
                 return false;
             }
             
@@ -14061,7 +14137,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
 
         std::int64_t rhs_imm = 0;
-        if (sym->type.size_bytes() >= 8 &&
+        if (!sym->type.is_float() && sym->type.size_bytes() >= 8 &&
             (bin.op == Op::AddAssign || bin.op == Op::SubAssign) &&
             try_get_i64_immediate(*bin.rhs, rhs_imm)) {
             std::int64_t delta = bin.op == Op::AddAssign ? rhs_imm : -rhs_imm;
@@ -14102,31 +14178,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
         }
         
-        // Apply operation
-            switch (bin.op) {
-                case Op::AddAssign:
-                    emit_.add(x64::Reg::RAX, rhs_reg);
-                    break;
-            case Op::SubAssign:
-                emit_.sub(x64::Reg::RAX, rhs_reg);
-                break;
-            case Op::MulAssign:
-                emit_.imul(x64::Reg::RAX, rhs_reg);
-                break;
-            case Op::DivAssign:
-                emit_.cqo();
-                emit_.idiv(rhs_reg);
-                break;
-            case Op::ModAssign:
-                emit_.cqo();
-                emit_.idiv(rhs_reg);
-                emit_.mov(x64::Reg::RAX, x64::Reg::RDX);  // remainder lives in rdx
-                break;
-                default:
-                    error("unsupported compound assignment operator");
-                    return false;
-        }
-        if (!emit_coerce_rax_to_type(sym->type)) {
+        if (!emit_compound_op_rax(bin.op, rhs_reg, sym->type)) {
             return false;
         }
         

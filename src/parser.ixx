@@ -131,6 +131,14 @@ public:
 private:
     std::vector<Token> tokens_;
     std::size_t pos_;
+    bool allow_struct_literals_ = true;
+
+    struct StructLitGuard {
+        bool& flag;
+        bool prev;
+        StructLitGuard(bool& f, bool val) : flag(f), prev(f) { flag = val; }
+        ~StructLitGuard() { flag = prev; }
+    };
     std::vector<ParseError> errors_;
     std::size_t loop_counter_;
     std::size_t max_iterations_;
@@ -714,6 +722,9 @@ private:
     }
 
     [[nodiscard]] bool looks_like_struct_literal_after(std::size_t brace_offset = 0) const {
+        if (!allow_struct_literals_) {
+            return false;
+        }
         if (peek(brace_offset).kind != TokenKind::LBrace) {
             return false;
         }
@@ -724,8 +735,7 @@ private:
             return false;
         }
 
-        // note: bounds check needed since brace_offset + 2 could exceed token count near EOF
-        if (brace_offset + 2 >= tokens_.size()) {
+        if (pos_ + brace_offset + 2 >= tokens_.size()) {
             return false;
         }
         const auto next_kind = peek(brace_offset + 2).kind;
@@ -1840,7 +1850,11 @@ private:
     }
 
     std::optional<ast::StmtPtr> parse_if_stmt() {
-        auto cond = parse_expr();
+        std::optional<ast::ExprPtr> cond;
+        {
+            StructLitGuard no_struct(allow_struct_literals_, false);
+            cond = parse_expr();
+        }
         if (!cond) return std::nullopt;
 
         auto then_block = parse_stmt_suite_or_single(
@@ -1953,7 +1967,11 @@ private:
     }
 
     std::optional<ast::StmtPtr> parse_while_stmt() {
-        auto cond = parse_expr();
+        std::optional<ast::ExprPtr> cond;
+        {
+            StructLitGuard no_struct(allow_struct_literals_, false);
+            cond = parse_expr();
+        }
         if (!cond) return std::nullopt;
         auto body = parse_stmt_suite_or_single(
             "parse_while_stmt_body",
@@ -3516,6 +3534,7 @@ private:
         }
 
         if (match(TokenKind::LParen)) {
+            StructLitGuard allow_struct(allow_struct_literals_, true);
             auto inner = parse_expr();
             consume(TokenKind::RParen, "expected ')'");
             return inner;
