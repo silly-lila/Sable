@@ -7654,22 +7654,36 @@ function bool strbuf_append_int(StrBuf buf, i64 value) {
         neg = true
         mag = (0 - value) as u64
     }
+    let base = buf.data
     var pos = buf.len + 23
     var digits = 0
-    loop {
+    while mag >= 4294967296 {
         let quotient = mag / 10
-        mem.write8(buf.data + pos, 48 + ((mag - quotient * 10) as int))
+        mem_write_i8(base + pos, 48 + ((mag - quotient * 10) as int))
+        mag = quotient
+        pos = pos - 1
+        digits = digits + 1
+    }
+    loop {
+        let quotient = (mag * 3435973837) >> 35
+        mem_write_i8(base + pos, 48 + ((mag - quotient * 10) as int))
         mag = quotient
         pos = pos - 1
         digits = digits + 1
         if mag == 0 { break }
     }
     if neg {
-        mem.write8(buf.data + pos, 45)
+        mem_write_i8(base + pos, 45)
         pos = pos - 1
         digits = digits + 1
     }
-    mem.move(buf.data + buf.len, buf.data + pos + 1, digits)
+    let dst = base + buf.len
+    let src = base + pos + 1
+    var k = 0
+    while k < digits {
+        mem_write_i8(dst + k, mem_read_i8(src + k))
+        k = k + 1
+    }
     buf.len = buf.len + digits
     return true
 }
@@ -7710,8 +7724,9 @@ function str strbuf_terminate_view(StrBuf buf) {
     if !strbuf_reserve(buf, buf.len + 1) {
         return "" as str
     }
-    mem.write8(buf.data + buf.len, 0)
-    return buf.data as str
+    mem_write_i8(buf.data + buf.len, 0)
+    return bu)SBSTRBUF"
+            R"SBSTRBUF(f.data as str
 }
 
 // materialize the contents as a fresh heap string. empty builders yield an empty
@@ -7723,8 +7738,7 @@ function str strbuf_to_string(StrBuf buf) {
     return string_substring(strbuf_view(buf), 0, buf.len)
 }
 
-// materialize the contents as a fresh hea)SBSTRBUF"
-            R"SBSTRBUF(p string and reset the builder to empty.
+// materialize the contents as a fresh heap string and reset the builder to empty.
 function str strbuf_take_string(StrBuf buf) {
     if buf == 0 || buf.data == 0 || buf.len <= 0 {
         return make_string("")
