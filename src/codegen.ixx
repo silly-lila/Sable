@@ -15517,9 +15517,36 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_.pop(x64::Reg::RSI);  // src -> RSI
         emit_.pop(x64::Reg::RCX);  // len -> RCX
         
-        // rep movsb
+        // fast small-copy path (4..16 bytes) avoids rep movsb microcode startup cost
+        emit_.cmp_imm(x64::Reg::RCX, 16);
+        std::size_t mc_big = emit_.jcc_rel32(x64::Emitter::CC_A);
+        emit_.cmp_imm(x64::Reg::RCX, 8);
+        std::size_t mc_lt8 = emit_.jcc_rel32(x64::Emitter::CC_B);
+        // 8..16 bytes: overlapping head + tail 64-bit copy
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x06); // mov rax, [rsi]
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x54); emit_.buffer().emit8(0x0E); emit_.buffer().emit8(0xF8); // mov rdx, [rsi+rcx-8]
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x07); // mov [rdi], rax
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x54); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xF8); // mov [rdi+rcx-8], rdx
+        std::size_t mc_done1 = emit_.jmp_rel32_placeholder();
+
+        emit_.patch_jump(mc_lt8);
+        emit_.cmp_imm(x64::Reg::RCX, 4);
+        std::size_t mc_lt4 = emit_.jcc_rel32(x64::Emitter::CC_B);
+        // 4..7 bytes: overlapping head + tail 32-bit copy
+        emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x06); // mov eax, [rsi]
+        emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x54); emit_.buffer().emit8(0x0E); emit_.buffer().emit8(0xFC); // mov edx, [rsi+rcx-4]
+        emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x07); // mov [rdi], eax
+        emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x54); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xFC); // mov [rdi+rcx-4], edx
+        std::size_t mc_done2 = emit_.jmp_rel32_placeholder();
+
+        emit_.patch_jump(mc_big);
+        emit_.patch_jump(mc_lt4);
+        // rep movsb for >16 or <4 bytes
         emit_.buffer().emit8(0xF3);
         emit_.buffer().emit8(0xA4);
+
+        emit_.patch_jump(mc_done1);
+        emit_.patch_jump(mc_done2);
 
         emit_.pop(x64::Reg::RSI);
         emit_.pop(x64::Reg::RDI);
@@ -16242,10 +16269,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     }
 
     [[nodiscard]] bool generate_dll_string_length(const ast::CallExpr& call) {
-        // inline strlen: scan bytes from str ptr until null, count in rax
+        // inline strlen: constant-fold string literals, otherwise scan until null
         if (call.args.empty()) {
             error("string_length requires str argument");
             return false;
+        }
+
+        if (auto* lit = std::get_if<ast::LiteralExpr>(&call.args[0]->kind)) {
+            if (auto* s = std::get_if<std::string>(&lit->value)) {
+                emit_.mov_imm64(x64::Reg::RAX, static_cast<std::uint64_t>(s->size()));
+                return true;
+            }
         }
 
         if (!generate_expr(*call.args[0])) return false;
