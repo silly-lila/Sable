@@ -1115,6 +1115,35 @@ private:
         BinaryOpTypeGuard& operator=(const BinaryOpTypeGuard&) = delete;
     };
 
+    [[nodiscard]] std::optional<Type> pick_binary_operand_type(const ast::Expr& lhs, const ast::Expr& rhs) {
+        auto lhs_t = infer_expr_type(lhs);
+        auto rhs_t = infer_expr_type(rhs);
+        auto is_useful = [](const std::optional<Type>& t) {
+            if (!t) return false;
+            if (t->is_float() || t->is_integer()) return true;
+            if (auto* p = std::get_if<PrimitiveType>(&t->kind)) {
+                return *p == PrimitiveType::Ptr || *p == PrimitiveType::Bool;
+            }
+            return std::holds_alternative<PointerType>(t->kind);
+        };
+        auto is_unsigned_type = [](const std::optional<Type>& t) {
+            if (!t) return false;
+            if (auto* p = std::get_if<PrimitiveType>(&t->kind)) {
+                return *p == PrimitiveType::U8 || *p == PrimitiveType::U16 ||
+                       *p == PrimitiveType::U32 || *p == PrimitiveType::U64 ||
+                       *p == PrimitiveType::U128 || *p == PrimitiveType::Ptr;
+            }
+            return std::holds_alternative<PointerType>(t->kind);
+        };
+        if (lhs_t && lhs_t->is_float()) return lhs_t;
+        if (rhs_t && rhs_t->is_float()) return rhs_t;
+        if (is_unsigned_type(lhs_t)) return lhs_t;
+        if (is_unsigned_type(rhs_t)) return rhs_t;
+        if (is_useful(lhs_t)) return lhs_t;
+        if (is_useful(rhs_t)) return rhs_t;
+        return std::nullopt;
+    }
+
     // monotonic counter for deterministic spawn variable names
     std::size_t spawn_counter_ = 0;
     
@@ -3411,13 +3440,19 @@ private:
                 }
 
                 using Op = ast::BinaryExpr::Op;
+                auto uleft = static_cast<std::uint64_t>(left);
+                auto uright = static_cast<std::uint64_t>(right);
                 switch (bin.op) {
-                    case Op::Add: return make_i64_literal(left + right);
-                    case Op::Sub: return make_i64_literal(left - right);
-                    case Op::Mul: return make_i64_literal(left * right);
+                    case Op::Add: return make_i64_literal(static_cast<std::int64_t>(uleft + uright));
+                    case Op::Sub: return make_i64_literal(static_cast<std::int64_t>(uleft - uright));
+                    case Op::Mul: return make_i64_literal(static_cast<std::int64_t>(uleft * uright));
                     case Op::Div:
                         if (right == 0) {
                             error("division by zero in constant initializer");
+                            return std::nullopt;
+                        }
+                        if (left == (std::numeric_limits<std::int64_t>::min)() && right == -1) {
+                            error("signed integer overflow in constant division");
                             return std::nullopt;
                         }
                         return make_i64_literal(left / right);
@@ -3426,12 +3461,25 @@ private:
                             error("modulo by zero in constant initializer");
                             return std::nullopt;
                         }
+                        if (left == (std::numeric_limits<std::int64_t>::min)() && right == -1) {
+                            return make_i64_literal(0);
+                        }
                         return make_i64_literal(left % right);
                     case Op::BitAnd: return make_i64_literal(left & right);
                     case Op::BitOr: return make_i64_literal(left | right);
                     case Op::BitXor: return make_i64_literal(left ^ right);
-                    case Op::Shl: return make_i64_literal(left << right);
-                    case Op::Shr: return make_i64_literal(left >> right);
+                    case Op::Shl:
+                        if (right < 0 || right >= 64) {
+                            error("shift count out of range in constant initializer");
+                            return std::nullopt;
+                        }
+                        return make_i64_literal(static_cast<std::int64_t>(uleft << right));
+                    case Op::Shr:
+                        if (right < 0 || right >= 64) {
+                            error("shift count out of range in constant initializer");
+                            return std::nullopt;
+                        }
+                        return make_i64_literal(left >> right);
                     case Op::Eq: return make_bool_literal(left == right);
                     case Op::Ne: return make_bool_literal(left != right);
                     case Op::Lt: return make_bool_literal(left < right);
@@ -3456,9 +3504,26 @@ private:
 
                 if (resolved->is_integer()) {
                     std::int64_t imm = 0;
-                    if (!try_get_i64_immediate(*value, imm)) {
+                    if (auto* fv = std::get_if<double>(&value->value)) {
+                        if (auto* p = std::get_if<PrimitiveType>(&resolved->kind); p && *p == PrimitiveType::U64) {
+                            imm = static_cast<std::int64_t>(static_cast<std::uint64_t>(*fv));
+                        } else {
+                            imm = static_cast<std::int64_t>(*fv);
+                        }
+                    } else if (!try_get_i64_immediate(*value, imm)) {
                         error("constant cast to integer requires integer-compatible value");
                         return std::nullopt;
+                    }
+                    if (auto* p = std::get_if<PrimitiveType>(&resolved->kind)) {
+                        switch (*p) {
+                            case PrimitiveType::I8:  imm = static_cast<std::int8_t>(imm); break;
+                            case PrimitiveType::U8:  imm = static_cast<std::uint8_t>(imm); break;
+                            case PrimitiveType::I16: imm = static_cast<std::int16_t>(imm); break;
+                            case PrimitiveType::U16: imm = static_cast<std::uint16_t>(imm); break;
+                            case PrimitiveType::I32: imm = static_cast<std::int32_t>(imm); break;
+                            case PrimitiveType::U32: imm = static_cast<std::uint32_t>(imm); break;
+                            default: break;
+                        }
                     }
                     auto out = make_i64_literal(imm);
                     out.type = std::move(*resolved);
@@ -6128,11 +6193,59 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool emit_convert_rax_u64_to_f64_bits() {
+        emit_.sub_imm(x64::Reg::RSP, 8);
+        emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+        std::size_t is_high = emit_.jcc_rel32(x64::Emitter::CC_S);
+        // rax < 2^63: signed conversion is exact
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC0); // cvtsi2sd xmm0, rax
+        std::size_t done = emit_.jmp_rel32_placeholder();
+        emit_.patch_jump(is_high);
+        // rax >= 2^63: r11 = (rax >> 1) | (rax & 1), double(r11) * 2.0
+        emit_.mov(x64::Reg::R11, x64::Reg::RAX);
+        emit_.shr_imm(x64::Reg::R11, 1);
+        emit_.and_imm(x64::Reg::RAX, 1);
+        emit_.or_(x64::Reg::R11, x64::Reg::RAX);
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC3); // cvtsi2sd xmm0, r11
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x58); emit_.buffer().emit8(0xC0); // addsd xmm0, xmm0
+        emit_.patch_jump(done);
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x11); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd [rsp], xmm0
+        emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 0);
+        emit_.add_smart(x64::Reg::RSP, 8);
+        return true;
+    }
+
+    [[nodiscard]] bool emit_convert_rax_f64_bits_to_u64() {
+        emit_.sub_imm(x64::Reg::RSP, 16);
+        emit_.mov_store(x64::Reg::RSP, 0, x64::Reg::RAX);
+        emit_.mov_imm64(x64::Reg::R11, 0x43E0000000000000ULL); // 2^63 as f64
+        emit_.mov_store(x64::Reg::RSP, 8, x64::Reg::R11);
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd xmm0, [rsp]
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x08); // movsd xmm1, [rsp+8]
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2E); emit_.buffer().emit8(0xC1); // ucomisd xmm0, xmm1
+        std::size_t ge_2p63 = emit_.jcc_rel32(x64::Emitter::CC_AE);
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xC0); // cvttsd2si rax, xmm0
+        std::size_t done = emit_.jmp_rel32_placeholder();
+        emit_.patch_jump(ge_2p63);
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5C); emit_.buffer().emit8(0xC1); // subsd xmm0, xmm1
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xC0); // cvttsd2si rax, xmm0
+        emit_.mov_imm64(x64::Reg::R11, 0x8000000000000000ULL);
+        emit_.xor_(x64::Reg::RAX, x64::Reg::R11);
+        emit_.patch_jump(done);
+        emit_.add_smart(x64::Reg::RSP, 16);
+        return true;
+    }
+
     [[nodiscard]] bool emit_coerce_rax_to_type(const Type& target, const ast::Expr* source_expr = nullptr) {
         auto source_type = source_expr ? infer_expr_type(*source_expr) : std::nullopt;
 
         if (target.is_float()) {
             if (!source_type || !source_type->is_float()) {
+                if (source_type) {
+                    if (auto* p = std::get_if<PrimitiveType>(&source_type->kind); p && *p == PrimitiveType::U64) {
+                        return emit_convert_rax_u64_to_f64_bits();
+                    }
+                }
                 return emit_convert_rax_i64_to_f64_bits();
             }
             return true;
@@ -6140,8 +6253,14 @@ private:
 
         if (target.is_integer() || is_bool_type(target) || is_pointer_like_type(target)) {
             if (source_type && source_type->is_float()) {
-                if (!emit_convert_rax_f64_bits_to_i64()) {
-                    return false;
+                bool is_u64 = false;
+                if (auto* p = std::get_if<PrimitiveType>(&target.kind)) {
+                    is_u64 = (*p == PrimitiveType::U64);
+                }
+                if (is_u64) {
+                    if (!emit_convert_rax_f64_bits_to_u64()) return false;
+                } else {
+                    if (!emit_convert_rax_f64_bits_to_i64()) return false;
                 }
             }
             emit_truncate_or_extend_rax(target);
@@ -6924,7 +7043,21 @@ private:
 
             if (stmts[i]->is<ast::LetStmt>()) {
                 const auto& let = stmts[i]->as<ast::LetStmt>();
-                if (!let.is_mut && let.init && !expr_is_struct_value(*let.init) &&
+                bool needs_let_coercion = false;
+                if (let.type) {
+                    if (auto resolved = canonicalize_type(*let.type)) {
+                        if (auto* p = std::get_if<PrimitiveType>(&resolved->kind)) {
+                            if (*p == PrimitiveType::I8 || *p == PrimitiveType::U8 ||
+                                *p == PrimitiveType::I16 || *p == PrimitiveType::U16 ||
+                                *p == PrimitiveType::I32 || *p == PrimitiveType::U32 ||
+                                *p == PrimitiveType::U64 || *p == PrimitiveType::Bool ||
+                                *p == PrimitiveType::F32 || *p == PrimitiveType::F64) {
+                                needs_let_coercion = true;
+                            }
+                        }
+                    }
+                }
+                if (!let.is_mut && let.init && !needs_let_coercion && !expr_is_struct_value(*let.init) &&
                     count_ident_uses_in_expr(let.name, *let.init) == 0 &&
                     expr_is_side_effect_free(*let.init) &&
                     can_generate_pure_expr(*let.init)) {
@@ -7792,6 +7925,14 @@ private:
 
         if (bin.rhs->is<ast::IdentExpr>() && bin.rhs->as<ast::IdentExpr>().name == ident.name) {
             return std::nullopt;
+        }
+        if (auto* call = std::get_if<ast::CallExpr>(&bin.rhs->kind)) {
+            auto target = resolve_call_target_name(*call);
+            if (target && *target == "realloc" && !call->args.empty()) {
+                if (auto* arg0 = std::get_if<ast::IdentExpr>(&call->args[0]->kind); arg0 && arg0->name == ident.name) {
+                    return std::nullopt;
+                }
+            }
         }
 
         return std::format(
@@ -10959,7 +11100,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 return false;
             }
             // type-context guard for the comparison so unsigned-aware cc is selected
-            BinaryOpTypeGuard cond_guard(this, infer_expr_type(*bin->lhs));
+            BinaryOpTypeGuard cond_guard(this, pick_binary_operand_type(*bin->lhs, *bin->rhs));
             // float comparisons can't use the integer cmp fast paths
             if (binary_type_is_float()) {
                 if (!generate_expr(condition)) return false;
@@ -11361,10 +11502,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             emit_.mov_imm64(x64::Reg::R10, static_cast<std::uint64_t>(value));
             return x64::Reg::R10;  // caller must pop R10 after use
         };
-        // floats can't go through imm path - bail to the reg path
+        // floats can't go through integer imm path - convert int immediate to f64 bits
         if (binary_type_is_float()) {
-            // load imm bits as the f64 (interpret as int) and dispatch via reg path
-            x64::Reg scratch = load_imm_scratch(imm);
+            double as_f64 = static_cast<double>(imm);
+            std::int64_t fbits = std::bit_cast<std::int64_t>(as_f64);
+            x64::Reg scratch = load_imm_scratch(fbits);
             bool ok = emit_binary_into_with_rhs_reg(dst, op, scratch);
             if (dst_is_scratch) emit_.pop(x64::Reg::R10);
             return ok;
@@ -12091,6 +12233,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
 
         if (auto* bin = std::get_if<ast::BinaryExpr>(&expr.kind)) {
+            BinaryOpTypeGuard type_guard(this, pick_binary_operand_type(*bin->lhs, *bin->rhs));
             if (!validate_binary_operands(*bin)) {
                 return false;
             }
@@ -13107,7 +13250,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (is_useful(rhs_t)) return rhs_t;
             return std::nullopt;
         };
-        BinaryOpTypeGuard type_guard(this, pick_operand_type());
+        BinaryOpTypeGuard type_guard(this, pick_binary_operand_type(*bin.lhs, *bin.rhs));
 
         // reject string/char operands for arithmetic, bitwise and ordering ops.
         // these currently fall through to raw pointer arithmetic and miscompile

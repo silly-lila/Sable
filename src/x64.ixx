@@ -1507,8 +1507,8 @@ public:
 
         // byte 1: R' X' B' R 0 0 mm
         std::uint8_t b1 = mmmmm & 0x03;
-        if (index < 8) b1 |= 0x40;      // X' = 1 when index is RAX-R15 (no extension)
-        // X' = 0 (bit 6 clear) when index is R8-R15 (needs extension)
+        bool x_bit = (index < 8) && !(index == 4 && (rm & 0x10));
+        if (x_bit) b1 |= 0x40;          // X' = 1 unless index >= 8 or reg-reg rm >= 16
         if (!(rm & 0x08))  b1 |= 0x20; // B'
         if (!(reg & 0x08)) b1 |= 0x80; // R̄ → bit 7 (inverted bit 3 of reg id = extends 0-7 to 8-15)
         if (!(reg & 0x10)) b1 |= 0x10; // R̄' → bit 4 (inverted bit 4 of reg id = extends 0-15 to 16-31)
@@ -1537,8 +1537,8 @@ public:
 
         // byte 1: R' X' B' R 0 0 mm
         std::uint8_t b1 = mmmmm & 0x03;
-        if (index < 8) b1 |= 0x40;      // X' = 1 when index is RAX-R15 (no extension)
-        // X' = 0 (bit 6 clear) when index is R8-R15 (needs extension)
+        bool x_bit = (index < 8) && !(index == 4 && (rm & 0x10));
+        if (x_bit) b1 |= 0x40;          // X' = 1 unless index >= 8 or reg-reg rm >= 16
         if (!(rm & 0x08))  b1 |= 0x20; // B'
         if (!(reg & 0x08)) b1 |= 0x80; // R̄ → bit 7
         if (!(reg & 0x10)) b1 |= 0x10; // R̄' → bit 4

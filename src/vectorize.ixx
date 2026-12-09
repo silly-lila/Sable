@@ -643,7 +643,11 @@ class Kernel {
                     e.add(R::R11, R::R8);
                     load_vector_reg(map_reg(s.dst), R::R11, 0);
                 }
-            } else if (n.op == Op::constant || n.op == Op::index) {
+            } else if (n.op == Op::constant) {
+                if (s.dst < 8) {
+                    broadcast_constant(map_reg(s.dst), n.bits);
+                }
+            } else if (n.op == Op::index) {
             } else if (n.op == Op::shl_imm) {
                 vector_shl_imm(e, loop.element, width, map_reg(s.dst), map_reg(s.lhs), static_cast<std::uint8_t>(n.bits));
             } else {

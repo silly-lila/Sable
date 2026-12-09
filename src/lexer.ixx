@@ -313,7 +313,7 @@ private:
             }
 #if defined(_WIN32)
             auto parsed = std::from_chars(parse_text.data(), parse_text.data() + parse_text.size(), dval);
-            bool ok = consumed_all(parse_text.data(), parse_text.data() + parse_text.size(), parsed);
+            bool ok = consumed_all(parse_text.data(), parse_text.data() + parse_text.size(), parsed) && std::isfinite(dval);
 #else
             std::string flt_buf(parse_text);
             char* flt_end = nullptr;
@@ -378,9 +378,30 @@ private:
                     case 'n':  value += '\n'; break;
                     case 't':  value += '\t'; break;
                     case 'r':  value += '\r'; break;
+                    case 'a':  value += '\a'; break;
+                    case 'b':  value += '\b'; break;
+                    case 'f':  value += '\f'; break;
+                    case 'v':  value += '\v'; break;
                     case '\\': value += '\\'; break;
                     case '"':  value += '"';  break;
+                    case '\'': value += '\''; break;
                     case '0':  value += '\0'; break;
+                    case 'x': {
+                        if (!is_xdigit_char(peek(1)) || !is_xdigit_char(peek(2))) {
+                            return make_token(TokenKind::Error, "invalid hex escape sequence in string", start);
+                        }
+                        advance();
+                        char h1 = peek();
+                        advance();
+                        char h2 = peek();
+                        auto hexval = [](char c) -> unsigned {
+                            if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+                            if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+                            return static_cast<unsigned>(c - 'A' + 10);
+                        };
+                        value += static_cast<char>((hexval(h1) << 4) | hexval(h2));
+                        break;
+                    }
                     default:
                         return make_token(TokenKind::Error, "unknown escape sequence in string", start);
                 }
@@ -408,6 +429,10 @@ private:
         if (at_end()) {
             return make_token(TokenKind::Error, "unterminated char", start);
         }
+        if (peek() == '\'') {
+            advance();
+            return make_token(TokenKind::Error, "empty char literal", start);
+        }
 
         std::uint32_t value = 0;
         if (peek() == '\\') {
@@ -419,9 +444,30 @@ private:
                 case 'n':  value = '\n'; break;
                 case 't':  value = '\t'; break;
                 case 'r':  value = '\r'; break;
+                case 'a':  value = '\a'; break;
+                case 'b':  value = '\b'; break;
+                case 'f':  value = '\f'; break;
+                case 'v':  value = '\v'; break;
                 case '\\': value = '\\'; break;
                 case '\'': value = '\''; break;
+                case '"': value = '"'; break;
                 case '0':  value = '\0'; break;
+                case 'x': {
+                    if (!is_xdigit_char(peek(1)) || !is_xdigit_char(peek(2))) {
+                        return make_token(TokenKind::Error, "invalid hex escape sequence in char", start);
+                    }
+                    advance();
+                    char h1 = peek();
+                    advance();
+                    char h2 = peek();
+                    auto hexval = [](char c) -> unsigned {
+                        if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+                        if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+                        return static_cast<unsigned>(c - 'A' + 10);
+                    };
+                    value = (hexval(h1) << 4) | hexval(h2);
+                    break;
+                }
                 default:
                     return make_token(TokenKind::Error, "unknown escape sequence in char", start);
             }
