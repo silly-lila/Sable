@@ -8259,7 +8259,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] static void push_unique_symbol(std::vector<Symbol*>& symbols, Symbol* sym) {
+    static void push_unique_symbol(std::vector<Symbol*>& symbols, Symbol* sym) {
         if (!sym) {
             return;
         }
@@ -10466,7 +10466,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         std::int32_t buf_table_bytes = static_cast<std::int32_t>(buffer_syms.size() * 8);
         emit_.sub_imm(x64::Reg::RSP, buf_table_bytes);
         for (std::size_t i = 0; i < buffer_syms.size(); ++i) {
-            emit_ptr_symbol_into(buffer_syms[i], x64::Reg::RAX);
+            (void)emit_ptr_symbol_into(buffer_syms[i], x64::Reg::RAX);
             if (!is_native_image_output()) {
                 emit_.add_smart(x64::Reg::RAX, 8); // array length offset
             }
@@ -12031,16 +12031,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     auto op_type = infer_expr_type(*un->operand);
                     if (op_type && op_type->is_float()) {
                         auto reg_idx = static_cast<std::uint8_t>(dst);
-                        auto* prim = std::get_if<PrimitiveType>(&op_type->kind); bool is_f32 = prim && *prim == PrimitiveType::F32;
-                        if (!is_f32) {
-                            emit_.buffer().emit8(static_cast<std::uint8_t>(0x48 | (reg_idx >= 8 ? 1 : 0)));
-                        } else if (reg_idx >= 8) {
-                            emit_.buffer().emit8(0x41);
-                        }
+                        emit_.buffer().emit8(static_cast<std::uint8_t>(0x48 | (reg_idx >= 8 ? 1 : 0)));
                         emit_.buffer().emit8(0x0F);
                         emit_.buffer().emit8(0xBA);
                         emit_.buffer().emit8(static_cast<std::uint8_t>(0xF8 | (reg_idx & 7)));
-                        emit_.buffer().emit8(is_f32 ? 31 : 63);
+                        emit_.buffer().emit8(63);
                     } else {
                         emit_.neg(dst);
                     }
@@ -13982,12 +13977,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             case Op::Neg: {
                 auto op_type = infer_expr_type(*un.operand);
                 if (op_type && op_type->is_float()) {
-                    auto* prim = std::get_if<PrimitiveType>(&op_type->kind); bool is_f32 = prim && *prim == PrimitiveType::F32;
-                    if (!is_f32) emit_.buffer().emit8(0x48);
+                    emit_.buffer().emit8(0x48);
                     emit_.buffer().emit8(0x0F);
                     emit_.buffer().emit8(0xBA);
-                    emit_.buffer().emit8(0xF8); // btc rax/eax, imm8
-                    emit_.buffer().emit8(is_f32 ? 31 : 63);
+                    emit_.buffer().emit8(0xF8); // btc rax, 63
+                    emit_.buffer().emit8(63);
                 } else {
                     emit_.neg(x64::Reg::RAX);
                 }
@@ -19043,7 +19037,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     std::int32_t buf_table_bytes = static_cast<std::int32_t>(buffer_syms.size() * 8);
                     emit_.sub_imm(x64::Reg::RSP, buf_table_bytes);
                     for (std::size_t i = 0; i < buffer_syms.size(); ++i) {
-                        emit_ptr_symbol_into(buffer_syms[i], x64::Reg::RAX);
+                        (void)emit_ptr_symbol_into(buffer_syms[i], x64::Reg::RAX);
                         emit_.mov_load(x64::Reg::RCX, x64::Reg::RBP, iter_start.stack_offset);
                         emit_.shl_imm(x64::Reg::RCX, 3); // iter_start * 8
                         emit_.add(x64::Reg::RAX, x64::Reg::RCX); // RAX = slice pointer
