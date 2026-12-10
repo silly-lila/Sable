@@ -621,7 +621,7 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
     return 0;
 }
 
-[[nodiscard]] int run_file(const std::string& filename, bool run_immediately, sable::OutputKind output_kind, bool quiet, bool timings, bool fast_mode, const std::filesystem::path& compiler_exe, bool vectorize_cli = true, sable::warnings::WarningPolicy warning_policy = {}) {
+[[nodiscard]] int run_file(const std::string& filename, bool run_immediately, sable::OutputKind output_kind, bool quiet, bool timings, bool fast_mode, const std::filesystem::path& compiler_exe, bool vectorize_cli = true, sable::warnings::WarningPolicy warning_policy = {}, const std::string& output_override = {}) {
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto elapsed_ms = [](auto start, auto end) {
         return std::chrono::duration<double, std::milli>(end - start).count();
@@ -723,12 +723,14 @@ static void print_timing_block(std::string_view title, const std::vector<sable::
             for (const auto& warning : result.warnings) {
                 std::print(std::cerr, "\033[1;93mwarning:\033[0m {}\n", warning);
             }
-            std::string outname = filename;
-            if (outname.ends_with(".sb") || outname.ends_with(".op")) {
-                outname = outname.substr(0, outname.size() - 3);
+            std::string outname = output_override;
+            if (outname.empty()) {
+                outname = filename;
+                if (outname.ends_with(".sb") || outname.ends_with(".op")) {
+                    outname = outname.substr(0, outname.size() - 3);
+                }
+                outname += std::string(sable::output_kind_extension(output_kind));
             }
-            
-            outname += std::string(sable::output_kind_extension(output_kind));
             auto main_offset = require_main_offset(result);
             if (!main_offset) {
                 std::print(std::cerr, "\033[1;91merror\033[0m: no 'main' function found; cannot generate a {} entry point\n",
@@ -1110,6 +1112,7 @@ export int main(int argc, char* argv[]) {
         bool vectorize = true;
         auto output_kind = sable::default_output_kind();
         std::string filename;
+        std::string output_override;
 
         sable::warnings::WarningPolicy warning_policy;
         bool warnings_enabled = false;
@@ -1136,6 +1139,8 @@ export int main(int argc, char* argv[]) {
                 output_kind = sable::OutputKind::Uefi;
             } else if (arg == "--bios") {
                 output_kind = sable::OutputKind::Bios;
+            } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+                output_override = argv[++i];
             } else if (arg == "--headless") {
                 // handled above
             } else if (arg == "--no-vectorize" || arg == "--no-simd") {
@@ -1200,7 +1205,7 @@ export int main(int argc, char* argv[]) {
             return 1;
         }
 
-        return run_file(filename, run, output_kind, quiet, timings, fast_mode, compiler_exe, vectorize, warning_policy);
+        return run_file(filename, run, output_kind, quiet, timings, fast_mode, compiler_exe, vectorize, warning_policy, output_override);
     } catch (const std::exception& ex) {
         std::print(std::cerr, "\033[1;91minternal error\033[0m: uncaught exception: {}\n", ex.what());
         return 1;

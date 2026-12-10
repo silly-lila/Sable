@@ -1198,6 +1198,81 @@ private:
                 emit_.buffer().emit8(0xCC);
                 return true;
             }},
+            // bare-metal x86-64 port i/o & cpu intrinsics
+            {"inb",             [this](const ast::CallExpr& c) {
+                if (c.args.size() != 1) { error("inb requires 1 argument (port)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.buffer().emit8(0x89); emit_.buffer().emit8(0xC2); // mov edx, eax
+                emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xC0); // xor eax, eax
+                emit_.buffer().emit8(0xEC);                             // in al, dx
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"outb",            [this](const ast::CallExpr& c) {
+                if (c.args.size() != 2) { error("outb requires 2 arguments (port, val)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.push(x64::Reg::RAX);
+                if (!generate_expr(*c.args[1])) { emit_.pop(x64::Reg::RDX); emit_.pop(x64::Reg::RDX); return false; }
+                emit_.pop(x64::Reg::RDX);
+                emit_.buffer().emit8(0xEE);                             // out dx, al
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"inw",             [this](const ast::CallExpr& c) {
+                if (c.args.size() != 1) { error("inw requires 1 argument (port)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.buffer().emit8(0x89); emit_.buffer().emit8(0xC2); // mov edx, eax
+                emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xC0); // xor eax, eax
+                emit_.buffer().emit8(0x66); emit_.buffer().emit8(0xED); // in ax, dx
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"outw",            [this](const ast::CallExpr& c) {
+                if (c.args.size() != 2) { error("outw requires 2 arguments (port, val)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.push(x64::Reg::RAX);
+                if (!generate_expr(*c.args[1])) { emit_.pop(x64::Reg::RDX); emit_.pop(x64::Reg::RDX); return false; }
+                emit_.pop(x64::Reg::RDX);
+                emit_.buffer().emit8(0x66); emit_.buffer().emit8(0xEF); // out dx, ax
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"inl",             [this](const ast::CallExpr& c) {
+                if (c.args.size() != 1) { error("inl requires 1 argument (port)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.buffer().emit8(0x89); emit_.buffer().emit8(0xC2); // mov edx, eax
+                emit_.buffer().emit8(0xED);                             // in eax, dx (zero-extends rax)
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"outl",            [this](const ast::CallExpr& c) {
+                if (c.args.size() != 2) { error("outl requires 2 arguments (port, val)"); return false; }
+                if (!generate_expr(*c.args[0])) return false;
+                emit_.push(x64::Reg::RDX);
+                emit_.push(x64::Reg::RAX);
+                if (!generate_expr(*c.args[1])) { emit_.pop(x64::Reg::RDX); emit_.pop(x64::Reg::RDX); return false; }
+                emit_.pop(x64::Reg::RDX);
+                emit_.buffer().emit8(0xEF);                             // out dx, eax
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"rdtsc",           [this](const ast::CallExpr&) {
+                emit_.push(x64::Reg::RDX);
+                emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x31); // rdtsc (edx:eax)
+                emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xC1); emit_.buffer().emit8(0xE2); emit_.buffer().emit8(32); // shl rdx, 32
+                emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x09); emit_.buffer().emit8(0xD0); // or rax, rdx
+                emit_.pop(x64::Reg::RDX);
+                return true;
+            }},
+            {"cpu_pause",       [this](const ast::CallExpr&) {
+                emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x90); // pause
+                return true;
+            }},
             // memory block operations
             {"memcpy",          [this](const ast::CallExpr& c) { return generate_dll_memcpy(c); }},
             {"memset",          [this](const ast::CallExpr& c) { return generate_dll_memset(c); }},

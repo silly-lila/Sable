@@ -821,8 +821,8 @@ public:
         detail::pad_to(stage2, stage2_total);
 
         std::size_t stage2_sectors = stage2_total / SECTOR_SIZE;
-        if (stage2_sectors > 127) {
-            throw std::overflow_error("BIOS image exceeds single-read int13h LBA sector limit (127 sectors)");
+        if (stage2_sectors > 1024) {
+            throw std::overflow_error("BIOS image exceeds low-memory loader limit (1024 sectors / 512 KiB)");
         }
 
         auto mbr = build_mbr(static_cast<std::uint16_t>(stage2_sectors));
@@ -862,51 +862,69 @@ private:
         e8(0x8E); e8(0xD0);               // mov ss, ax
         e8(0xBC); e16(0x7C00);            // mov sp, 0x7c00
 
-        // load stage2 sectors using bios int 13h ah=42h (lba extended read) with dap at dap_addr
-        // fallback: works on all qemu/modern bios disks (hdd/fdd/usb)
-        // mov ah, 0x42; mov si, dap_addr; int 0x13
-        e8(0xB4); e8(0x42);               // mov ah, 0x42
+        // load stage2 in 32-sector (16 KiB) chunks via int 13h ah=42h so we never wrap a 64 KiB segment
+        // bp = remaining sectors, si = dap_addr (starts at seg 0x07E0:0000 = 0x7E00, lba 1)
+        e8(0xBD); e16(stage2_sectors);    // mov bp, stage2_sectors
         e8(0xBE); std::size_t dap_ref = b.size(); e16(0); // mov si, dap_addr
+        std::size_t lba_loop = b.size();
+        e8(0x89); e8(0xE8);               // mov ax, bp
+        e8(0x3D); e16(32);                // cmp ax, 32
+        e8(0x76); e8(3);                  // jbe +3
+        e8(0xB8); e16(32);                // mov ax, 32
+        e8(0x89); e8(0x44); e8(0x02);     // mov [si+2], ax (dap.count)
+        e8(0x50);                         // push ax (save chunk count)
+        e8(0xB4); e8(0x42);               // mov ah, 0x42
         e8(0xCD); e8(0x13);               // int 0x13
-        e8(0x73); std::size_t jnc_lba_ok = b.size(); e8(0); // jnc lba_ok
-        // fallback to chs int 13h ah=02h (for floppy images where ah=42h isn't supported)
+        e8(0x58);                         // pop ax
+        e8(0x72); std::size_t jc_chs_fallback = b.size(); e8(0); // jc chs_fallback
+        e8(0x29); e8(0xC5);               // sub bp, ax
+        e8(0x74); std::size_t jz_load_done = b.size(); e8(0); // jz load_done
+        e8(0x01); e8(0x44); e8(0x08);     // add [si+8], ax (dap.lba_lo += chunk)
+        e8(0x81); e8(0x44); e8(0x06); e16(0x0400); // add word [si+6], 0x0400 (dap.seg += 16 KiB)
+        e8(0xEB); e8(static_cast<std::uint8_t>(static_cast<int>(lba_loop) - static_cast<int>(b.size() + 1)));
+
+        // fallback to chs int 13h ah=02h (for tiny floppy images where ah=42h isn't supported)
+        b[jc_chs_fallback] = static_cast<std::uint8_t>(b.size() - (jc_chs_fallback + 1));
         e8(0xB4); e8(0x02);               // mov ah, 0x02
-        e8(0xB0); e8(static_cast<std::uint8_t>(stage2_sectors)); // mov al, count
+        e8(0xB0); e8(static_cast<std::uint8_t>(stage2_sectors > 64 ? 64 : stage2_sectors));
         e8(0xB5); e8(0x00);               // mov ch, 0 (cyl 0)
         e8(0xB1); e8(0x02);               // mov cl, 2 (sector 2)
         e8(0xB6); e8(0x00);               // mov dh, 0 (head 0)
         e8(0xBB); e16(0x7E00);            // mov bx, 0x7e00
         e8(0xCD); e8(0x13);               // int 0x13
-        b[jnc_lba_ok] = static_cast<std::uint8_t>(b.size() - (jnc_lba_ok + 1));
+        b[jz_load_done] = static_cast<std::uint8_t>(b.size() - (jz_load_done + 1));
 
         // enable fast a20 (port 0x92)
         e8(0xE4); e8(0x92);               // in al, 0x92
         e8(0x0C); e8(0x02);               // or al, 2
         e8(0xE6); e8(0x92);               // out 0x92, al
 
-        // zero 3 pages at 0x1000..0x3fff (pml4=0x1000, pdpt=0x2000, pd=0x3000)
+        // zero 6 pages at 0x1000..0x6fff (pml4=0x1000, pdpt=0x2000, pd0..pd3=0x3000..0x6fff -> 4 GiB)
         e8(0xBF); e16(0x1000);            // mov di, 0x1000
-        e8(0xB9); e16(0x1800);            // mov cx, 0x1800 (6144 words = 12kb)
+        e8(0xB9); e16(0x3000);            // mov cx, 0x3000 (12288 words = 24kb)
         e8(0x31); e8(0xC0);               // xor ax, ax
         e8(0xF3); e8(0xAB);               // rep stosw
 
         // pml4[0] = 0x2003 (present | rw)
         e8(0xC7); e8(0x06); e16(0x1000); e16(0x2003);
-        // pdpt[0] = 0x3003 (present | rw)
+        // pdpt[0..3] = 0x3003, 0x4003, 0x5003, 0x6003 (identity-map full 4 GiB incl. PCI/VGA LFB)
         e8(0xC7); e8(0x06); e16(0x2000); e16(0x3003);
-        // fill pd[0..511] with 2mb identity huge pages (0x00000083 + i * 0x200000) -> 1 gib
+        e8(0xC7); e8(0x06); e16(0x2008); e16(0x4003);
+        e8(0xC7); e8(0x06); e16(0x2010); e16(0x5003);
+        e8(0xC7); e8(0x06); e16(0x2018); e16(0x6003);
+        // fill pd0..pd3[0..2047] with 2mb identity huge pages (0x00000083 + i * 0x200000) -> 4 gib
         e8(0xBF); e16(0x3000);            // mov di, 0x3000
         e8(0x66); e8(0xB8); e32(0x00000083); // mov eax, 0x83 (p|rw|ps)
-        e8(0xB9); e16(512);               // mov cx, 512
+        e8(0xB9); e16(2048);              // mov cx, 2048
         std::size_t pd_loop = b.size();
         e8(0x66); e8(0x89); e8(0x05);     // mov [di], eax
         e8(0x66); e8(0x05); e32(0x00200000); // add eax, 2mb
         e8(0x83); e8(0xC7); e8(0x08);     // add di, 8
         e8(0xE2); e8(static_cast<std::uint8_t>(static_cast<int>(pd_loop) - static_cast<int>(b.size() + 1))); // loop pd_loop
 
-        // enable pae (cr4.pae = 1<<5)
+        // enable pae + osfxsr + osxmmexcpt (cr4 |= 0x620) so sse/xmm works in 64-bit mode
         e8(0x0F); e8(0x20); e8(0xE0);     // mov eax, cr4
-        e8(0x66); e8(0x83); e8(0xC8); e8(0x20); // or eax, 0x20
+        e8(0x66); e8(0x0D); e32(0x00000620); // or eax, 0x620
         e8(0x0F); e8(0x22); e8(0xE0);     // mov cr4, eax
 
         // load cr3 = 0x1000
@@ -922,9 +940,10 @@ private:
         // load gdt
         e8(0x0F); e8(0x01); e8(0x16); std::size_t gdtr_ref = b.size(); e16(0); // lgdt [gdtr]
 
-        // enable protected mode + paging simultaneously (cr0 |= pe | pg = 0x80000001)
+        // enable protected mode + paging + mp, clear em (cr0 = (cr0 & ~4) | 0x80000003)
         e8(0x0F); e8(0x20); e8(0xC0);     // mov eax, cr0
-        e8(0x66); e8(0x0D); e32(0x80000001); // or eax, 0x80000001
+        e8(0x66); e8(0x83); e8(0xE0); e8(0xFB); // and eax, ~4 (clear em)
+        e8(0x66); e8(0x0D); e32(0x80000003); // or eax, 0x80000003 (pe|mp|pg)
         e8(0x0F); e8(0x22); e8(0xC0);     // mov cr0, eax
 
         // far jump directly into 64-bit long mode at selector 0x08 : 0x7e00!
@@ -952,8 +971,8 @@ private:
         // disk address packet (16 bytes) for int 13h ah=42h
         std::size_t dap_off = b.size();
         e8(16); e8(0);                    // size=16, reserved=0
-        e16(stage2_sectors);              // number of sectors to read
-        e16(0x7E00); e16(0x0000);         // dest buffer 0000:7e00
+        e16(32);                          // sectors per chunk (patched in loop)
+        e16(0x0000); e16(0x07E0);         // dest buffer 07E0:0000 (= physical 0x7E00)
         e32(1); e32(0);                   // starting lba = 1 (sector right after mbr)
 
         std::uint16_t dap_addr = static_cast<std::uint16_t>(MBR_LOAD_ADDR + dap_off);
