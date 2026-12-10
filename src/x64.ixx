@@ -242,6 +242,11 @@ public:
     }
 
     void mov(Reg dst, Reg src) {
+        if (dst == src) {
+            peephole_eliminated_++;
+            return;
+        }
+        mov_r64_sites_.push_back(buf_.pos());
         buf_.emit8(rex(true, src, dst));
         buf_.emit8(0x89);
         buf_.emit8(modrm(0b11, src, dst));
@@ -872,7 +877,13 @@ public:
     [[nodiscard]] const std::unordered_set<std::size_t>& jump_targets() const {
         return jump_targets_;
     }
-    void clear_jump_targets() { jump_targets_.clear(); }
+    void clear_jump_targets() {
+        jump_targets_.clear();
+        mov_r64_sites_.clear();
+    }
+    [[nodiscard]] const std::vector<std::size_t>& mov_r64_sites() const {
+        return mov_r64_sites_;
+    }
 
     void patch_jump(std::size_t jump_pos) {
         std::int32_t rel = static_cast<std::int32_t>(buf_.pos() - jump_pos - 4);
@@ -2648,6 +2659,8 @@ private:
     int peephole_eliminated_ = 0;
     // byte offsets that a branch can jump to; the peephole never rewrites these
     std::unordered_set<std::size_t> jump_targets_;
+    // exact byte offsets of emitted 3-byte `mov r64, r64` instructions
+    std::vector<std::size_t> mov_r64_sites_;
 };
 
 // EXECUTABLE MEMORY (Windows)

@@ -61,7 +61,7 @@ function bool algo_is_odd_i64(i64 item) {
 }
 
 function void algo_swap_i64(ptr a, ptr b) {
-    if a == b {
+    if a == 0 || b == 0 || a == b {
         return
     }
     let tmp = mem.read(a)
@@ -5648,6 +5648,11 @@ function i64 math_ext_gcd(i64 a, i64 b, *i64 x, *i64 y) {
         old_t = t
         t = nt
     }
+    if old_r < 0 {
+        old_r = 0 - old_r
+        old_s = 0 - old_s
+        old_t = 0 - old_t
+    }
     if x != 0 {
         x[0] = old_s
     }
@@ -5664,12 +5669,13 @@ function i64 math_isqrt(i64 n) {
     if n <= 0 {
         return 0
     }
-    // Newton's method on integers, seeded by a bit-length estimate
+    // overflow-safe integer Newton iteration (works up to INT64_MAX)
     var x = n
-    var y = (x + 1) / 2
+    var y = (x >> 1) + (x & 1)
     while y < x {
         x = y
-        y = (x + n / x) / 2
+        let q = n / x
+        y = (x >> 1) + (q >> 1) + (x & q & 1)
     }
     return x
 }
@@ -6212,8 +6218,12 @@ function ptr make_copy(ptr src, int size) {
         return make_zero(1)
     }
     let block = malloc(size)
-    if block != 0 && src != 0 {
-        memcpy(block, src, size)
+    if block != 0 {
+        if src != 0 {
+            memcpy(block, src, size)
+        } else {
+            memset(block, 0, size)
+        }
     }
     return block
 }
@@ -6347,6 +6357,12 @@ function void move_cells(ptr dst, ptr src, int cells) {
 function int compare(ptr a, ptr b, int size) {
     if size <= 0 || a == b {
         return 0
+    }
+    if a == 0 {
+        return -1
+    }
+    if b == 0 {
+        return 1
     }
     return memcmp(a, b, size)
 }
@@ -6948,6 +6964,9 @@ function str path_dirname(str source) {
 }
 
 function str path_ext(str source) {
+    if source == 0 {
+        return text_clone("")
+    }
     let base_start = path_last_sep(source) + 1
     let total = string_length(source)
     let p = source as ptr
@@ -6962,6 +6981,9 @@ function str path_ext(str source) {
 }
 
 function str path_stem(str source) {
+    if source == 0 {
+        return text_clone("")
+    }
     let base_start = path_last_sep(source) + 1
     let total = string_length(source)
     let p = source as ptr
@@ -8188,13 +8210,15 @@ function Vec vec_new(int capacity) {
     }
 
     let store = array_new(capacity)
+    var actual_cap = 0
     if store != 0 {
         mem.write(store - 16, 0)
+        actual_cap = capacity
     }
     return Vec {
         data: store,
         size: 0,
-        cap: capacity,
+        cap: actual_cap,
     }
 }
 
@@ -8320,9 +8344,9 @@ function Vec vec_reserve(Vec vec, int min_capacity) {
 
 function Vec vec_push(Vec vec, i64 item) {
     let used = vec.size
-    if used >= vec.cap {
+    if vec.data == 0 || used >= vec.cap {
         vec = vec_reserve(vec, used + 1)
-        if vec.cap <= used {
+        if vec.data == 0 || vec.cap <= used {
             return vec
         }
     }
@@ -8397,11 +8421,16 @@ function Vec vec_append(Vec vec, Vec other) {
     }
 
     let used = vec.size
+    let self_append = vec.data == other.data
     vec = vec_reserve(vec, used + other_used)
-    if vec.cap < used + other_used {
+    if vec.data == 0 || vec.cap < used + other_used {
         return vec
     }
-    mem.copy_cells(vec.data + used * 8, other.data, other_used)
+    var src = other.data
+    if self_append {
+        src = vec.data
+    }
+    mem.copy_cells(vec.data + used * 8, src, other_used)
     vec.size = used + other_used
     vec_sync_len(vec)
     return vec

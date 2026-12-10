@@ -485,69 +485,39 @@ public:
             return false;
         };
 
-        int eliminated = 0;
+        int eliminated = emit_.peephole_eliminated();
+        const auto& sites = emit_.mov_r64_sites();
 
-        // pass 1: eliminate mov dst,src; mov src,dst (copy-back redundancy)
-        // and mov dst,reg; mov dst,[reg+offset] (dead move before load from same base)
-        for (std::size_t i = 0; i < size; ) {
-            // decode mov r64, r64 (opcode 0x89, mod=11)
-            // encoding: [REX] 89 ModRM  where ModRM = 0xC0 | (reg<<3) | rm
-            // REX = 0x40 | (W?8:0) | (reg_ext?4:0) | (rm_ext?1:0)
+        // only inspect verified mov r64, r64 instruction starts so we never
+        // corrupt immediates or rip-relative displacements that contain 48 89 xx
+        for (std::size_t k = 0; k + 1 < sites.size(); ++k) {
+            std::size_t i = sites[k];
+            if (sites[k + 1] != i + 3 || i + 6 > size) {
+                continue;
+            }
             std::uint8_t rex1 = code[i];
-            bool is_rex1 = (rex1 & 0xF0) == 0x40 && (rex1 & 0x08);
-            std::uint8_t opcode1 = (i + 1 < size) ? code[i + 1] : 0;
-            std::uint8_t modrm1 = (i + 2 < size) ? code[i + 2] : 0;
-
-            if (!is_rex1 || opcode1 != 0x89 || (modrm1 >> 6) != 3) {
-                i++;
-                continue;
-            }
-
-            std::uint8_t reg1_field = (modrm1 >> 3) & 7;
-            std::uint8_t rm1_field = modrm1 & 7;
-            bool reg1_ext = (rex1 & 0x04) != 0;
-            bool rm1_ext = (rex1 & 0x01) != 0;
-            std::uint8_t full_reg1 = reg1_field + (reg1_ext ? 8 : 0);
-            std::uint8_t full_rm1 = rm1_field + (rm1_ext ? 8 : 0);
-
-            // eliminate mov reg,reg where dst == src (identity move)
-            if (full_reg1 == full_rm1) {
-                if (reachable(i, 3)) { i += 3; continue; }
-                code[i] = 0x90; code[i+1] = 0x90; code[i+2] = 0x90;
-                eliminated++;
-                i += 3;
-                continue;
-            }
-
-            // check next instruction
-            if (i + 3 >= size) { i += 3; continue; }
+            std::uint8_t opcode1 = code[i + 1];
+            std::uint8_t modrm1 = code[i + 2];
             std::uint8_t rex2 = code[i + 3];
-            bool is_rex2 = (rex2 & 0xF0) == 0x40 && (rex2 & 0x08);
-            std::uint8_t opcode2 = (i + 4 < size) ? code[i + 4] : 0;
-            std::uint8_t modrm2 = (i + 5 < size) ? code[i + 5] : 0;
+            std::uint8_t opcode2 = code[i + 4];
+            std::uint8_t modrm2 = code[i + 5];
 
-            // pattern: mov dst,src; mov src,dst (copy-back redundancy)
-            // keep the first mov (save), eliminate the second (redundant copy-back)
-            if (is_rex2 && opcode2 == 0x89 && (modrm2 >> 6) == 3) {
-                std::uint8_t reg2_field = (modrm2 >> 3) & 7;
-                std::uint8_t rm2_field = modrm2 & 7;
-                bool reg2_ext = (rex2 & 0x04) != 0;
-                bool rm2_ext = (rex2 & 0x01) != 0;
-                std::uint8_t full_reg2 = reg2_field + (reg2_ext ? 8 : 0);
-                std::uint8_t full_rm2 = rm2_field + (rm2_ext ? 8 : 0);
+            if ((rex1 & 0xF8) != 0x48 || opcode1 != 0x89 || (modrm1 >> 6) != 3) continue;
+            if ((rex2 & 0xF8) != 0x48 || opcode2 != 0x89 || (modrm2 >> 6) != 3) continue;
 
-                if (full_reg1 == full_rm2 && full_rm1 == full_reg2) {
-                    // only safe when neither mov is a branch landing spot: a jump to
-                    // the second mov would otherwise lose the value it copies back.
-                    if (reachable(i, 6)) { i += 6; continue; }
-                    code[i+3] = 0x90; code[i+4] = 0x90; code[i+5] = 0x90;
-                    eliminated++;
-                    i += 6;
-                    continue;
-                }
+            std::uint8_t full_reg1 = ((modrm1 >> 3) & 7) + ((rex1 & 0x04) ? 8 : 0);
+            std::uint8_t full_rm1  = (modrm1 & 7)        + ((rex1 & 0x01) ? 8 : 0);
+            std::uint8_t full_reg2 = ((modrm2 >> 3) & 7) + ((rex2 & 0x04) ? 8 : 0);
+            std::uint8_t full_rm2  = (modrm2 & 7)        + ((rex2 & 0x01) ? 8 : 0);
+
+            if (full_reg1 == full_rm2 && full_rm1 == full_reg2) {
+                if (reachable(i, 6)) continue;
+                code[i + 3] = 0x90;
+                code[i + 4] = 0x90;
+                code[i + 5] = 0x90;
+                eliminated++;
+                ++k;
             }
-
-            i += 3;
         }
 
         if (eliminated > 0) {
@@ -1260,8 +1230,9 @@ private:
             {"string_append",   [this](const ast::CallExpr& c) { return generate_dll_string_append(c); }},
             {"concat",          [this](const ast::CallExpr& c) { return generate_dll_string_append(c); }},
             {"make_string",     [this](const ast::CallExpr& c) { return generate_dll_make_string(c); }},
-            {"int_to_string",   [this](const ast::CallExpr& c) { return generate_dll_int_to_string(c); }},
-            {"itoa",            [this](const ast::CallExpr& c) { return generate_dll_int_to_string(c); }},
+            {"int_to_string",   [this](const ast::CallExpr& c) { return generate_dll_int_to_string(c, false); }},
+            {"uint_to_string",  [this](const ast::CallExpr& c) { return generate_dll_int_to_string(c, true); }},
+            {"itoa",            [this](const ast::CallExpr& c) { return generate_dll_int_to_string(c, false); }},
             {"string_equals",   [this](const ast::CallExpr& c) { return generate_dll_string_equals(c); }},
             {"streq",           [this](const ast::CallExpr& c) { return generate_dll_string_equals(c); }},
             {"string_starts_with", [this](const ast::CallExpr& c) { return generate_dll_string_starts_with(c); }},
@@ -6014,7 +5985,23 @@ private:
                 if (e.op == ast::UnaryExpr::Op::Not) {
                     return Type::make_primitive(PrimitiveType::Bool);
                 }
-                return infer_expr_type(*e.operand);
+                auto operand_t = infer_expr_type(*e.operand);
+                if (!operand_t) return std::nullopt;
+                if (e.op == ast::UnaryExpr::Op::Deref) {
+                    auto resolved = canonicalize_type(*operand_t);
+                    const Type& base = resolved ? *resolved : *operand_t;
+                    if (auto* ptr = std::get_if<PointerType>(&base.kind)) {
+                        return ptr->pointee->clone();
+                    }
+                    if (auto* arr = std::get_if<ArrayType>(&base.kind)) {
+                        return arr->element->clone();
+                    }
+                    return Type::make_primitive(PrimitiveType::I64);
+                }
+                if (e.op == ast::UnaryExpr::Op::AddrOf || e.op == ast::UnaryExpr::Op::AddrOfMut) {
+                    return Type::make_ptr(operand_t->clone(), e.op == ast::UnaryExpr::Op::AddrOfMut);
+                }
+                return operand_t;
             },
             [&](const ast::BinaryExpr& e) -> std::optional<Type> {
                 using Op = ast::BinaryExpr::Op;
@@ -6278,6 +6265,14 @@ private:
                 }
                 return emit_convert_rax_i64_to_f64_bits();
             }
+            return true;
+        }
+
+        if (is_bool_type(target) && source_type && source_type->is_float()) {
+            // both +0.0 and -0.0 are false; any non-zero float (including 0.5 and NaN) is true
+            emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            emit_.setcc(x64::Emitter::CC_NE, x64::Reg::RAX);
+            emit_.movzx_byte(x64::Reg::RAX, x64::Reg::RAX);
             return true;
         }
 
@@ -7256,33 +7251,38 @@ private:
         if (!generate_expr(*switch_stmt.subject)) {
             return false;
         }
-        emit_.push(x64::Reg::RAX);
+        // keep subject in a frame slot so rsp stays 16-byte aligned across case calls
+        push_scope();
+        auto& subj_sym = current_scope_->define("__switch_subj", Type::make_primitive(PrimitiveType::I64), true);
+        emit_.mov_store(x64::Reg::RBP, subj_sym.stack_offset, x64::Reg::RAX);
 
         std::vector<std::size_t> done_patches;
         for (const auto& branch : switch_stmt.cases) {
             if (auto case_type = infer_expr_type(*branch.value); case_type && case_type->is_float()) {
-                emit_.add_smart(x64::Reg::RSP, 8);
+                pop_scope();
                 error("switch does not support float case values yet");
                 return false;
             }
 
             if (!generate_expr(*branch.value)) {
-                emit_.add_smart(x64::Reg::RSP, 8);
+                pop_scope();
                 return false;
             }
 
-            emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 0);
-            emit_.cmp(x64::Reg::RCX, x64::Reg::RAX);
+            x64::Reg cmp_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+            emit_.mov_load(cmp_reg, x64::Reg::RBP, subj_sym.stack_offset);
+            emit_.cmp(cmp_reg, x64::Reg::RAX);
             std::size_t next_case = emit_.jcc_rel32(x64::Emitter::CC_NE);
 
-            emit_.add_smart(x64::Reg::RSP, 8);
             push_scope();
             if (!generate_stmt_list(branch.body)) {
+                pop_scope();
                 pop_scope();
                 return false;
             }
             if (!suite_guarantees_return(branch.body)) {
                 if (!emit_defers_for_scope(current_scope_)) {
+                    pop_scope();
                     pop_scope();
                     return false;
                 }
@@ -7293,15 +7293,16 @@ private:
             emit_.patch_jump(next_case);
         }
 
-        emit_.add_smart(x64::Reg::RSP, 8);
         if (switch_stmt.else_block) {
             push_scope();
             if (!generate_stmt_list(*switch_stmt.else_block)) {
+                pop_scope();
                 pop_scope();
                 return false;
             }
             if (!suite_guarantees_return(*switch_stmt.else_block)) {
                 if (!emit_defers_for_scope(current_scope_)) {
+                    pop_scope();
                     pop_scope();
                     return false;
                 }
@@ -7312,6 +7313,7 @@ private:
         for (auto patch : done_patches) {
             emit_.patch_jump(patch);
         }
+        pop_scope();
         return true;
     }
 
@@ -7427,6 +7429,11 @@ private:
                 }
             }
             if (!generate_expr(*ret.value)) return false;
+            if (has_current_function_return_type_ && !current_function_return_type_.is_void()) {
+                if (!emit_coerce_rax_to_type(current_function_return_type_, ret.value.get())) {
+                    return false;
+                }
+            }
         } else {
             // `return` with no value in a function that must produce one: the caller
             // reads RAX uninitialised.
@@ -7694,7 +7701,7 @@ private:
     }
 
     [[nodiscard]] static bool is_obviously_heap_owning_builtin(std::string_view name) {
-        static constexpr std::array<std::string_view, 12> kOwningBuiltins = {
+        static constexpr std::array<std::string_view, 13> kOwningBuiltins = {
             "malloc",
             "array_new",
             "new_array",
@@ -7705,6 +7712,7 @@ private:
             "string_append",
             "concat",
             "int_to_string",
+            "uint_to_string",
             "itoa",
             "string_substring",
         };
@@ -12897,7 +12905,14 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         return false;
                     }
                     emit_.mov_store(x64::Reg::RBP, part_sym.stack_offset, x64::Reg::RAX);
-                    if (!emit_call1("int_to_string", make_ident_expr("__fstr_part"))) {
+                    bool is_u64 = false;
+                    if (part_type) {
+                        if (auto* p = std::get_if<PrimitiveType>(&part_type->kind); p && *p == PrimitiveType::U64) {
+                            is_u64 = true;
+                        }
+                    }
+                    std::string fmt_fn = (is_u64 && is_native_image_output()) ? "uint_to_string" : "int_to_string";
+                    if (!emit_call1(std::move(fmt_fn), make_ident_expr("__fstr_part"))) {
                         pop_scope();
                         return false;
                     }
@@ -13365,9 +13380,18 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         bool folded = false;
                         const bool is_unsigned = binary_type_is_unsigned();
                         switch (bin.op) {
-                            case Op::Add: result = *lhs_val + *rhs_val; folded = true; break;
-                            case Op::Sub: result = *lhs_val - *rhs_val; folded = true; break;
-                            case Op::Mul: result = *lhs_val * *rhs_val; folded = true; break;
+                            case Op::Add:
+                                result = static_cast<std::int64_t>(static_cast<std::uint64_t>(*lhs_val) + static_cast<std::uint64_t>(*rhs_val));
+                                folded = true;
+                                break;
+                            case Op::Sub:
+                                result = static_cast<std::int64_t>(static_cast<std::uint64_t>(*lhs_val) - static_cast<std::uint64_t>(*rhs_val));
+                                folded = true;
+                                break;
+                            case Op::Mul:
+                                result = static_cast<std::int64_t>(static_cast<std::uint64_t>(*lhs_val) * static_cast<std::uint64_t>(*rhs_val));
+                                folded = true;
+                                break;
                             case Op::Div:
                                 if (*rhs_val != 0 &&
                                     !(!is_unsigned && *lhs_val == (std::numeric_limits<std::int64_t>::min)() && *rhs_val == -1)) {
@@ -13436,11 +13460,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // short-circuit && - dont eval rhs if lhs is false
         if (bin.op == Op::And) {
+            auto lhs_t = infer_expr_type(*bin.lhs);
+            auto rhs_t = infer_expr_type(*bin.rhs);
             if (!generate_expr(*bin.lhs)) return false;
-            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            if (lhs_t && lhs_t->is_float()) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
             std::size_t skip_rhs = emit_.jcc_rel32(x64::Emitter::CC_E); // lhs false -> skip
             if (!generate_expr(*bin.rhs)) return false;
-            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            if (rhs_t && rhs_t->is_float()) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
             emit_.setcc(x64::Emitter::CC_NE, x64::Reg::RAX);
             emit_.movzx_byte(x64::Reg::RAX, x64::Reg::RAX);
             std::size_t done = emit_.jmp_rel32_placeholder();
@@ -13452,11 +13480,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // short-circuit || - dont eval rhs if lhs is true
         if (bin.op == Op::Or) {
+            auto lhs_t = infer_expr_type(*bin.lhs);
+            auto rhs_t = infer_expr_type(*bin.rhs);
             if (!generate_expr(*bin.lhs)) return false;
-            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            if (lhs_t && lhs_t->is_float()) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
             std::size_t skip_rhs = emit_.jcc_rel32(x64::Emitter::CC_NE); // lhs true -> skip
             if (!generate_expr(*bin.rhs)) return false;
-            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            if (rhs_t && rhs_t->is_float()) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
+            else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
             emit_bool_result(x64::Emitter::CC_NE);
             std::size_t done = emit_.jmp_rel32_placeholder();
             emit_.patch_jump(skip_rhs);
@@ -13465,8 +13497,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return true;
         }
 
+        bool need_lhs_to_float = false;
+        bool need_rhs_to_float = false;
+        if (binary_type_is_float()) {
+            auto lhs_t = infer_expr_type(*bin.lhs);
+            auto rhs_t = infer_expr_type(*bin.rhs);
+            need_lhs_to_float = !(lhs_t && lhs_t->is_float());
+            need_rhs_to_float = !(rhs_t && rhs_t->is_float());
+        }
+
         std::int64_t rhs_imm = 0;
-        if (try_get_i64_immediate(*bin.rhs, rhs_imm) && supports_binary_rhs_imm(bin.op, rhs_imm)) {
+        if (!need_lhs_to_float && try_get_i64_immediate(*bin.rhs, rhs_imm) && supports_binary_rhs_imm(bin.op, rhs_imm)) {
             if (!generate_expr(*bin.lhs)) return false;
             return emit_binary_with_rhs_imm(bin.op, rhs_imm);
         }
@@ -13481,7 +13522,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
         }
 
-        if (bin.rhs->is<ast::IdentExpr>()) {
+        if (!need_lhs_to_float && !need_rhs_to_float && bin.rhs->is<ast::IdentExpr>()) {
             // fast path: rhs ident is bound to a register, use it directly
             // follows inline aliases for inlined fn params
             auto resolve_bound = [&](const ast::Expr& e) -> std::optional<x64::Reg> {
@@ -13516,7 +13557,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
         }
 
-        if (bin.rhs->is<ast::FieldExpr>()) {
+        if (!need_lhs_to_float && !need_rhs_to_float && bin.rhs->is<ast::FieldExpr>()) {
             const auto& field = bin.rhs->as<ast::FieldExpr>();
             std::int32_t stack_field_off = 0;
             if (try_stack_struct_field_offset(field, stack_field_off)) {
@@ -13561,12 +13602,18 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // Generate left operand -> RAX
         if (!generate_expr(*bin.lhs)) return false;
+        if (need_lhs_to_float) {
+            if (!emit_coerce_rax_to_type(Type::make_primitive(PrimitiveType::F64), bin.lhs.get())) return false;
+        }
         
         // Save to stack temporarily
         emit_.push(x64::Reg::RAX);
 
         // Generate right operand -> RAX
         if (!generate_expr(*bin.rhs)) return false;
+        if (need_rhs_to_float) {
+            if (!emit_coerce_rax_to_type(Type::make_primitive(PrimitiveType::F64), bin.rhs.get())) return false;
+        }
 
         // Move right to a scratch reg, pop left to RAX
         x64::Reg rhs_reg_actual = x64::Reg::R11;
@@ -13710,17 +13757,30 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 return false;
             }
 
-            if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) {
-                return false;
-            }
-            
-            // pop value into a scratch reg, store at [rax]
+            // pop saved rhs value into rax, coerce it to field_type, and keep base ptr intact
             auto value_reg = pick_scratch_reg({x64::Reg::RAX});
             if (!value_reg) {
                 error("no scratch register available for field assignment");
                 return false;
             }
-            emit_.pop(*value_reg);
+            if (base_sym) {
+                emit_.pop(x64::Reg::RAX);
+                if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) {
+                    return false;
+                }
+                emit_.mov(*value_reg, x64::Reg::RAX);
+            } else {
+                // rax = base pointer, [rsp] = rhs value
+                emit_.push(x64::Reg::RAX);
+                emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8);
+                if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) {
+                    emit_.add_smart(x64::Reg::RSP, 16);
+                    return false;
+                }
+                emit_.mov(*value_reg, x64::Reg::RAX);
+                emit_.pop(x64::Reg::RAX);
+                emit_.add_smart(x64::Reg::RSP, 8);
+            }
 
             if (base_sym) {
                 if (auto bound = lookup_bound_reg(base_sym)) {
@@ -13792,6 +13852,10 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     stride = typed_element_stride(*elem_type);
                     is_typed_raw = true;
                 }
+            }
+            // coerce rhs to element type before saving (e.g. arr[i] = 5 on *f64 / *f32)
+            if (is_typed_raw && elem_type) {
+                if (!emit_coerce_rax_to_type(*elem_type, bin.rhs.get())) return false;
             }
             // value is already in RAX; save it while we compute the element address
             emit_.push(x64::Reg::RAX);
@@ -13939,11 +14003,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 // load base pointer
                 if (!emit_load_global_base_ptr(x64::Reg::RAX)) return false;
                 
-                // pop value into RCX, store at base + offset
-                emit_.pop(x64::Reg::RCX);
+                x64::Reg val_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                emit_.pop(val_reg);
                 std::int32_t global_offset = 0;
                 if (!checked_global_offset(ident.name, it->second.offset, global_offset)) return false;
-                emit_.mov_store(x64::Reg::RAX, global_offset, x64::Reg::RCX);
+                emit_.mov_store(x64::Reg::RAX, global_offset, val_reg);
                 return true;
             }
             
@@ -14058,6 +14122,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     if (save_rcx) emit_.pop(x64::Reg::RCX);
                     return false;
                 }
+                if (field_type->is_float()) {
+                    if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) {
+                        if (save_rcx) emit_.pop(x64::Reg::RCX);
+                        return false;
+                    }
+                }
                 emit_.push(x64::Reg::RAX);
 
                 if (auto bound = lookup_bound_reg(sym)) {
@@ -14102,6 +14172,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             
             // eval rhs
             if (!generate_expr(*bin.rhs)) return false;
+            if (field_type->is_float()) {
+                if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) return false;
+            }
             emit_.push(x64::Reg::RAX); // save rhs
             
             // load base pointer and current field value
@@ -14125,6 +14198,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             // apply op
             if (!emit_compound_op_rax(bin.op, *rhs_reg, *field_type)) {
                 return false;
+            }
+            if (!field_type->is_float()) {
+                emit_truncate_or_extend_rax(*field_type);
             }
             
             // store result back
@@ -14150,8 +14226,42 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         const auto& ident = bin.lhs->as<ast::IdentExpr>();
         Symbol* sym = current_scope_->lookup(ident.name);
         if (!sym) {
-            error_undefined_name("variable", ident.name, collect_value_name_candidates());
-            return false;
+            auto git = globals_.find(ident.name);
+            if (git == globals_.end()) {
+                error_undefined_name("variable", ident.name, collect_value_name_candidates());
+                return false;
+            }
+            if (!git->second.is_mut) {
+                error(describe_rebinding_target("global", ident.name));
+                return false;
+            }
+            if (!has_global_slot_) {
+                error("global variable storage is unavailable");
+                return false;
+            }
+            std::int32_t global_offset = 0;
+            if (!checked_global_offset(ident.name, git->second.offset, global_offset)) return false;
+
+            if (!generate_expr(*bin.rhs)) return false;
+            if (git->second.type.is_float()) {
+                if (!emit_coerce_rax_to_type(git->second.type, bin.rhs.get())) return false;
+            }
+            emit_.push(x64::Reg::RAX);
+            if (!emit_load_global_base_ptr(x64::Reg::RAX)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            x64::Reg base_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX}).value_or(x64::Reg::R10);
+            x64::Reg rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX, base_reg}).value_or(x64::Reg::R11);
+            emit_.mov(base_reg, x64::Reg::RAX);
+            emit_.mov_load(x64::Reg::RAX, base_reg, global_offset);
+            emit_.pop(rhs_reg);
+            if (!emit_compound_op_rax(bin.op, rhs_reg, git->second.type)) return false;
+            if (!git->second.type.is_float()) {
+                emit_truncate_or_extend_rax(git->second.type);
+            }
+            emit_.mov_store(base_reg, global_offset, x64::Reg::RAX);
+            return true;
         }
         if (!sym->is_mut) {
             error(describe_rebinding_target("variable", ident.name));
@@ -14161,7 +14271,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         std::int64_t rhs_imm = 0;
         if (!sym->type.is_float() && sym->type.size_bytes() >= 8 &&
             (bin.op == Op::AddAssign || bin.op == Op::SubAssign) &&
-            try_get_i64_immediate(*bin.rhs, rhs_imm)) {
+            try_get_i64_immediate(*bin.rhs, rhs_imm) &&
+            !(bin.op == Op::SubAssign && rhs_imm == (std::numeric_limits<std::int64_t>::min)())) {
             std::int64_t delta = bin.op == Op::AddAssign ? rhs_imm : -rhs_imm;
             if (auto bound = lookup_bound_reg(sym)) {
                 emit_.add_smart(*bound, delta);
@@ -14189,6 +14300,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // Generate right side -> RAX
         if (!generate_expr(*bin.rhs)) return false;
+        if (sym->type.is_float()) {
+            if (!emit_coerce_rax_to_type(sym->type, bin.rhs.get())) return false;
+        }
         x64::Reg rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX}).value_or(x64::Reg::R11);
         emit_.mov(rhs_reg, x64::Reg::RAX);  // Save RHS
 
@@ -14202,6 +14316,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         if (!emit_compound_op_rax(bin.op, rhs_reg, sym->type)) {
             return false;
+        }
+        if (!sym->type.is_float()) {
+            emit_truncate_or_extend_rax(sym->type);
         }
         
         // Store result
@@ -16688,10 +16805,10 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return true;
     }
 
-    [[nodiscard]] bool generate_dll_int_to_string(const ast::CallExpr& call) {
-        // int_to_string(n) -> heap-allocated decimal string
+    [[nodiscard]] bool generate_dll_int_to_string(const ast::CallExpr& call, bool is_unsigned = false) {
+        // int_to_string(n) / uint_to_string(n) -> heap-allocated decimal string
         if (call.args.empty()) {
-            error("int_to_string requires an argument");
+            error(is_unsigned ? "uint_to_string requires an argument" : "int_to_string requires an argument");
             return false;
         }
 
@@ -16727,21 +16844,23 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         // check sign, r9 = is_negative flag
         emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xC9);  // xor r9, r9
-        emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x85); emit_.buffer().emit8(0xC0);  // test r8, r8
-        std::size_t jns_pos = emit_.buffer().pos();
-        emit_.buffer().emit8(0x79); emit_.buffer().emit8(0x00);  // jns .positive (short jump)
+        if (!is_unsigned) {
+            emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x85); emit_.buffer().emit8(0xC0);  // test r8, r8
+            std::size_t jns_pos = emit_.buffer().pos();
+            emit_.buffer().emit8(0x79); emit_.buffer().emit8(0x00);  // jns .positive (short jump)
 
-        // negative: negate and set flag
-        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xD8);  // neg r8
-        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xC7); emit_.buffer().emit8(0xC1);
-        emit_.buffer().emit8(0x01); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00);  // mov r9, 1
+            // negative: negate and set flag
+            emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xD8);  // neg r8
+            emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xC7); emit_.buffer().emit8(0xC1);
+            emit_.buffer().emit8(0x01); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00);  // mov r9, 1
 
-        // .positive:
-        std::size_t positive_label = emit_.buffer().pos();
-        {
-            auto off = static_cast<std::int64_t>(positive_label) - static_cast<std::int64_t>(jns_pos) - 2;
-            if (off < -128 || off > 127) throw std::logic_error("short jump offset out of range");
-            emit_.buffer().data()[jns_pos + 1] = static_cast<std::uint8_t>(off);
+            // .positive:
+            std::size_t positive_label = emit_.buffer().pos();
+            {
+                auto off = static_cast<std::int64_t>(positive_label) - static_cast<std::int64_t>(jns_pos) - 2;
+                if (off < -128 || off > 127) throw std::logic_error("short jump offset out of range");
+                emit_.buffer().data()[jns_pos + 1] = static_cast<std::uint8_t>(off);
+            }
         }
 
         // zero check

@@ -57,6 +57,9 @@ function str path_dirname(str source) {
 }
 
 function str path_ext(str source) {
+    if source == 0 {
+        return text_clone("")
+    }
     let base_start = path_last_sep(source) + 1
     let total = string_length(source)
     let p = source as ptr
@@ -71,6 +74,9 @@ function str path_ext(str source) {
 }
 
 function str path_stem(str source) {
+    if source == 0 {
+        return text_clone("")
+    }
     let base_start = path_last_sep(source) + 1
     let total = string_length(source)
     let p = source as ptr

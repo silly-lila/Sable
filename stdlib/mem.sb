@@ -24,8 +24,12 @@ function ptr make_copy(ptr src, int size) {
         return make_zero(1)
     }
     let block = malloc(size)
-    if block != 0 && src != 0 {
-        memcpy(block, src, size)
+    if block != 0 {
+        if src != 0 {
+            memcpy(block, src, size)
+        } else {
+            memset(block, 0, size)
+        }
     }
     return block
 }
@@ -159,6 +163,12 @@ function void move_cells(ptr dst, ptr src, int cells) {
 function int compare(ptr a, ptr b, int size) {
     if size <= 0 || a == b {
         return 0
+    }
+    if a == 0 {
+        return -1
+    }
+    if b == 0 {
+        return 1
     }
     return memcmp(a, b, size)
 }

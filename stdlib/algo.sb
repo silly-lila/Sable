@@ -52,7 +52,7 @@ function bool algo_is_odd_i64(i64 item) {
 }
 
 function void algo_swap_i64(ptr a, ptr b) {
-    if a == b {
+    if a == 0 || b == 0 || a == b {
         return
     }
     let tmp = mem.read(a)

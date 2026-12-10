@@ -24,13 +24,15 @@ function Vec vec_new(int capacity) {
     }
 
     let store = array_new(capacity)
+    var actual_cap = 0
     if store != 0 {
         mem.write(store - 16, 0)
+        actual_cap = capacity
     }
     return Vec {
         data: store,
         size: 0,
-        cap: capacity,
+        cap: actual_cap,
     }
 }
 
@@ -156,9 +158,9 @@ function Vec vec_reserve(Vec vec, int min_capacity) {
 
 function Vec vec_push(Vec vec, i64 item) {
     let used = vec.size
-    if used >= vec.cap {
+    if vec.data == 0 || used >= vec.cap {
         vec = vec_reserve(vec, used + 1)
-        if vec.cap <= used {
+        if vec.data == 0 || vec.cap <= used {
             return vec
         }
     }
@@ -233,11 +235,16 @@ function Vec vec_append(Vec vec, Vec other) {
     }
 
     let used = vec.size
+    let self_append = vec.data == other.data
     vec = vec_reserve(vec, used + other_used)
-    if vec.cap < used + other_used {
+    if vec.data == 0 || vec.cap < used + other_used {
         return vec
     }
-    mem.copy_cells(vec.data + used * 8, other.data, other_used)
+    var src = other.data
+    if self_append {
+        src = vec.data
+    }
+    mem.copy_cells(vec.data + used * 8, src, other_used)
     vec.size = used + other_used
     vec_sync_len(vec)
     return vec

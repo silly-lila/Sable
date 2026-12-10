@@ -1945,7 +1945,11 @@ private:
     }
 
     std::optional<ast::StmtPtr> parse_switch_stmt() {
-        auto subject = parse_expr();
+        std::optional<ast::ExprPtr> subject;
+        {
+            StructLitGuard no_struct(allow_struct_literals_, false);
+            subject = parse_expr();
+        }
         if (!subject) return std::nullopt;
 
         consume(TokenKind::LBrace, "expected '{' after switch subject");
@@ -1987,7 +1991,11 @@ private:
     }
 
     std::optional<ast::ExprPtr> parse_for_iterable() {
-        auto iter = parse_expr();
+        std::optional<ast::ExprPtr> iter;
+        {
+            StructLitGuard no_struct(allow_struct_literals_, false);
+            iter = parse_expr();
+        }
         if (!iter) return std::nullopt;
         if (match(TokenKind::DotDot)) {
             auto end = parse_expr();
