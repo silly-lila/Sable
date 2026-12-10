@@ -29,7 +29,7 @@ function int bitset_words_for(int bit_count) {
     if bit_count <= 0 {
         return 0
     }
-    return (bit_count + BITSET_WORD_BITS - 1) / BITSET_WORD_BITS
+    return ((bit_count - 1) / BITSET_WORD_BITS) + 1
 }
 
 function BitSet bitset_alloc_handle() {
@@ -171,7 +171,7 @@ function i64 bitset_word_mask(int bit_index) {
 
 // bits a bit to 1, growing if needed. returns false on allocation failure.
 function bool bitset_set(BitSet bits, int index) {
-    if bits == 0 || index < 0 {
+    if bits == 0 || index < 0 || index == 0x7FFFFFFFFFFFFFFF {
         return false
     }
     if index >= bits.bit_count {
@@ -270,9 +270,12 @@ function int bitset_find_next(BitSet bits, int start) {
     if index < 0 {
         index = 0
     }
-    while index < bits.bit_count {
+    while index >= 0 && index < bits.bit_count {
         if bitset_get(bits, index) {
             return index
+        }
+        if index == 0x7FFFFFFFFFFFFFFF {
+            break
         }
         index++
     }

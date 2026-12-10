@@ -984,6 +984,18 @@ private:
             emit8(code, 0x41); emit8(code, 0x55); // push r13 (bucket)
             emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD4); // mov r12, rdx (save flags)
 
+            // reject negative or overflow-prone sizes (>= 2^63) immediately
+            emit8(code, 0x4D); emit8(code, 0x85); emit8(code, 0xC0); // test r8, r8
+            emit8(code, 0x79); std::size_t size_non_neg = code.size(); emit8(code, 0); // jns
+            emit8(code, 0x31); emit8(code, 0xC0); // xor eax, eax
+            emit8(code, 0x41); emit8(code, 0x5D); // pop r13
+            emit8(code, 0x41); emit8(code, 0x5C); // pop r12
+            emit8(code, 0x5E); // pop rsi
+            emit8(code, 0x5F); // pop rdi
+            emit8(code, 0x5B); // pop rbx
+            emit8(code, 0xC3); // ret
+            patch8(code, size_non_neg, "alloc size non-neg");
+
             // if size > 1mb (0x100000): direct sys_mmap (+ madv_hugepage if >= 2mb)
             emit8(code, 0x49); emit8(code, 0x81); emit8(code, 0xF8); emit32(code, 1024 * 1024);
             emit8(code, 0x0F); emit8(code, 0x86); std::size_t jbe_pooled = code.size(); emit32(code, 0);
@@ -1189,6 +1201,19 @@ private:
             emit8(code, 0x4D); emit8(code, 0x89); emit8(code, 0xC4); // mov r12, r8
             emit8(code, 0x4D); emit8(code, 0x89); emit8(code, 0xCD); // mov r13, r9
             emit8(code, 0x49); emit8(code, 0x89); emit8(code, 0xD6); // mov r14, rdx
+
+            // reject negative or overflow-prone new_size (>= 2^63) immediately
+            emit8(code, 0x4D); emit8(code, 0x85); emit8(code, 0xED); // test r13, r13
+            emit8(code, 0x79); std::size_t rsize_non_neg = code.size(); emit8(code, 0); // jns
+            emit8(code, 0x31); emit8(code, 0xC0); // xor eax, eax
+            emit8(code, 0x41); emit8(code, 0x5E); // pop r14
+            emit8(code, 0x41); emit8(code, 0x5D); // pop r13
+            emit8(code, 0x41); emit8(code, 0x5C); // pop r12
+            emit8(code, 0x5E); // pop rsi
+            emit8(code, 0x5F); // pop rdi
+            emit8(code, 0x5B); // pop rbx
+            emit8(code, 0xC3); // ret
+            patch8(code, rsize_non_neg, "realloc size non-neg");
 
             // read header: rbx = old_total ([r12-32]), rax = tag ([r12-24])
             emit8(code, 0x49); emit8(code, 0x8B); emit8(code, 0x5C); emit8(code, 0x24); emit8(code, 0xE0); // mov rbx, [r12-32]

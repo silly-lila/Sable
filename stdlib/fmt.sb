@@ -19,6 +19,9 @@ function str fmt_int(int number) {
 
 function str fmt_int_pad_left(int number, int width) {
     let raw = int_to_string(number)
+    if raw == 0 {
+        return text_clone("")
+    }
     let out = text_pad_left(raw, width, "0")
     free(raw)
     return out
@@ -29,9 +32,12 @@ function str fmt_pair(str key, str val) {
 }
 
 function str fmt_csv3(str a, str b, str c) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
     let total = la + lb + lc + 2
     let buf = malloc(total + 1)
     if buf == 0 {

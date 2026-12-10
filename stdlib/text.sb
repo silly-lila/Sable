@@ -6,14 +6,26 @@ import ascii
 // - text_clone/text_slice/text_prefix/text_suffix/text_trim*/text_join*/text_repeat/text_pad*/text_surround return heap strings; caller must free.
 
 function int text_len(str text) {
+    if text == 0 {
+        return 0
+    }
     return string_length(text)
 }
 
 function bool text_is_empty(str text) {
+    if text == 0 {
+        return true
+    }
     return string_length(text) == 0
 }
 
 function bool text_eq(str a, str b) {
+    if a == 0 && b == 0 {
+        return true
+    }
+    if a == 0 || b == 0 {
+        return false
+    }
     return string_equals(a, b) != 0
 }
 
@@ -25,15 +37,21 @@ function str text_clone(str text) {
 }
 
 function str text_slice(str text, int start, int length) {
+    if text == 0 || length <= 0 {
+        return string_substring("", 0, 0)
+    }
     return string_substring(text, start, length)
 }
 
 function str text_prefix(str text, int length) {
+    if text == 0 || length <= 0 {
+        return string_substring("", 0, 0)
+    }
     return string_substring(text, 0, length)
 }
 
 function str text_suffix(str text, int length) {
-    if length <= 0 {
+    if text == 0 || length <= 0 {
         return string_substring("", 0, 0)
     }
     let total = string_length(text)
@@ -55,9 +73,15 @@ function int text_char_at(str text, int index) {
 }
 
 function bool text_starts_with(str text, str prefix) {
+    if prefix == 0 {
+        return true
+    }
     let prefix_len = string_length(prefix)
     if prefix_len == 0 {
         return true
+    }
+    if text == 0 {
+        return false
     }
     let text_len_val = string_length(text)
     if prefix_len > text_len_val {
@@ -67,9 +91,15 @@ function bool text_starts_with(str text, str prefix) {
 }
 
 function bool text_ends_with(str text, str suffix) {
+    if suffix == 0 {
+        return true
+    }
     let suffix_len = string_length(suffix)
     if suffix_len == 0 {
         return true
+    }
+    if text == 0 {
+        return false
     }
     let text_len_val = string_length(text)
     if suffix_len > text_len_val {
@@ -135,8 +165,17 @@ function bool text_contains_char(str text, int ch) {
 }
 
 function int text_find(str text, str needle) {
-    let text_len_val = string_length(text)
+    if needle == 0 {
+        return 0
+    }
     let needle_len = string_length(needle)
+    if needle_len == 0 {
+        return 0
+    }
+    if text == 0 {
+        return -1
+    }
+    let text_len_val = string_length(text)
     if needle_len == 0 {
         return 0
     }
@@ -193,6 +232,9 @@ function bool text_is_blank(str text) {
 }
 
 function str text_trim_left(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let len = string_length(text)
     let p = text as ptr
     var start = 0
@@ -206,6 +248,9 @@ function str text_trim_left(str text) {
 }
 
 function str text_trim_right(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let p = text as ptr
     var stop = string_length(text)
     while stop > 0 {
@@ -218,6 +263,9 @@ function str text_trim_right(str text) {
 }
 
 function str text_trim(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let len = string_length(text)
     let p = text as ptr
     var start = 0
@@ -242,9 +290,12 @@ function str text_join2(str left, str right) {
 }
 
 function str text_join3(str a, str b, str c) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
     let total = la + lb + lc
     let buf = malloc(total + 1)
     if buf == 0 {
@@ -260,10 +311,14 @@ function str text_join3(str a, str b, str c) {
 }
 
 function str text_join4(str a, str b, str c, str d) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
-    let ld = string_length(d)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    var ld = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
+    if d != 0 { ld = string_length(d) }
     let total = la + lb + lc + ld
     let buf = malloc(total + 1)
     if buf == 0 {
@@ -281,7 +336,7 @@ function str text_join4(str a, str b, str c, str d) {
 }
 
 function str text_repeat(str text, int count) {
-    if count <= 0 {
+    if text == 0 || count <= 0 {
         return string_substring("", 0, 0)
     }
     let len = string_length(text)
@@ -290,6 +345,9 @@ function str text_repeat(str text, int count) {
     }
     if count == 1 {
         return text_clone(text)
+    }
+    if count > (0x7FFFFFFFFFFFFFFF - 1) / len {
+        return string_substring("", 0, 0)
     }
 
     let total = len * count
@@ -300,7 +358,7 @@ function str text_repeat(str text, int count) {
 
     memcpy(buf, text as ptr, len)
     var filled = len
-    while filled * 2 <= total {
+    while filled <= total - filled {
         memcpy(buf + filled, buf, filled)
         filled *= 2
     }
@@ -314,8 +372,9 @@ function str text_repeat(str text, int count) {
 }
 
 function str text_pad_left(str text, int width, str fill) {
-    let len = string_length(text)
-    if len >= width {
+    var len = 0
+    if text != 0 { len = string_length(text) }
+    if len >= width || fill == 0 {
         return text_clone(text)
     }
     let fill_len = string_length(fill)
@@ -323,6 +382,9 @@ function str text_pad_left(str text, int width, str fill) {
         return text_clone(text)
     }
     let reps = width - len
+    if reps > (0x7FFFFFFFFFFFFFFF - 1 - len) / fill_len {
+        return text_clone(text)
+    }
     let pad_bytes = fill_len * reps
     let total = pad_bytes + len
     let buf = malloc(total + 1)
@@ -331,7 +393,7 @@ function str text_pad_left(str text, int width, str fill) {
     }
     memcpy(buf, fill as ptr, fill_len)
     var filled = fill_len
-    while filled * 2 <= pad_bytes {
+    while filled <= pad_bytes - filled {
         memcpy(buf + filled, buf, filled)
         filled *= 2
     }
@@ -348,8 +410,9 @@ function str text_pad_left(str text, int width, str fill) {
 }
 
 function str text_pad_right(str text, int width, str fill) {
-    let len = string_length(text)
-    if len >= width {
+    var len = 0
+    if text != 0 { len = string_length(text) }
+    if len >= width || fill == 0 {
         return text_clone(text)
     }
     let fill_len = string_length(fill)
@@ -357,6 +420,9 @@ function str text_pad_right(str text, int width, str fill) {
         return text_clone(text)
     }
     let reps = width - len
+    if reps > (0x7FFFFFFFFFFFFFFF - 1 - len) / fill_len {
+        return text_clone(text)
+    }
     let pad_bytes = fill_len * reps
     let total = len + pad_bytes
     let buf = malloc(total + 1)
@@ -369,7 +435,7 @@ function str text_pad_right(str text, int width, str fill) {
     let pad_dst = buf + len
     memcpy(pad_dst, fill as ptr, fill_len)
     var filled = fill_len
-    while filled * 2 <= pad_bytes {
+    while filled <= pad_bytes - filled {
         memcpy(pad_dst + filled, pad_dst, filled)
         filled *= 2
     }

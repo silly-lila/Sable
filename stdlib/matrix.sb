@@ -36,7 +36,7 @@ function Matrix matrix_alloc_handle() {
 // rows and cols below 1 give a null handle, never a malformed matrix
 function Matrix matrix_new(int rows, int cols) {
     var handle = 0 as Matrix
-    if rows > 0 && cols > 0 {
+    if rows > 0 && cols > 0 && rows <= 0x0FFFFFFFFFFFFFFF / cols {
         let block = mem.make_zero(rows * cols * 8)
         if block != 0 {
             let made = matrix_alloc_handle()
@@ -114,7 +114,7 @@ function bool matrix_is_empty(Matrix m) => matrix_rows(m) <= 0 || matrix_cols(m)
 function bool matrix_is_square(Matrix m) => m != 0 && m.rows > 0 && m.rows == m.cols
 
 function bool matrix_same_shape(Matrix a, Matrix b) =>
-    a != 0 && b != 0 && a.rows == b.rows && a.cols == b.cols
+    a != 0 && b != 0 && a.data != 0 && b.data != 0 && a.rows == b.rows && a.cols == b.cols
 
 function bool matrix_in_bounds(Matrix m, int r, int c) =>
     m != 0 && r >= 0 && r < m.rows && c >= 0 && c < m.cols

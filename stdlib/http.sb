@@ -208,14 +208,26 @@ function bool http_is_digit(int ch) {
 }
 
 function int http_len(str text_value) {
+    if text_value == 0 {
+        return 0
+    }
     return string_length(text_value)
 }
 
 function bool http_eq(str left, str right) {
+    if left == 0 and right == 0 {
+        return true
+    }
+    if left == 0 or right == 0 {
+        return false
+    }
     return string_equals(left, right) != 0
 }
 
 function bool http_is_empty(str text_value) {
+    if text_value == 0 {
+        return true
+    }
     return string_length(text_value) == 0
 }
 
@@ -387,8 +399,17 @@ function str http_url_decode(str text_value) {
 }
 
 function int http_find(str text_value, str needle) {
-    let text_len_val = string_length(text_value)
+    if needle == 0 {
+        return 0
+    }
     let needle_len = string_length(needle)
+    if needle_len == 0 {
+        return 0
+    }
+    if text_value == 0 {
+        return -1
+    }
+    let text_len_val = string_length(text_value)
     if needle_len == 0 {
         return 0
     }
@@ -413,6 +434,9 @@ function int http_find(str text_value, str needle) {
 }
 
 function int http_rfind_char(str text_value, int ch) {
+    if text_value == 0 {
+        return -1
+    }
     let p = text_value as ptr
     let target = ch & 255
     var i = string_length(text_value) - 1
@@ -554,6 +578,9 @@ function HttpResponse http_response_new_binary(int status, ptr body_bytes, int b
     if response == 0 {
         if raw_headers != 0 {
             free(raw_headers)
+        }
+        if body_bytes != 0 {
+            free(body_bytes)
         }
         return 0 as HttpResponse
     }
@@ -1190,7 +1217,9 @@ function str http_cookie_header_for(HttpCookieJar jar, str domain) {
         let vl = mem.read(jar.values + i * 8) as str
         if http_eq(dm, domain) and nm != 0 {
             var piece = http_join2(nm, "=")
-            let with_val = http_join2(piece, vl)
+            var val_s = vl
+            if val_s == 0 { val_s = "" }
+            let with_val = http_join2(piece, val_s)
             free(piece)
             var next = ""
             if matched > 0 {
@@ -1732,7 +1761,12 @@ function HttpRequest http_request_new(str method, str url) {
     req.url = http_dup(url)
     req.header_buf = malloc(64)
     req.header_len = 0
-    req.header_cap = 64
+    if req.header_buf != 0 {
+        req.header_cap = 64
+        mem.write8(req.header_buf, 0)
+    } else {
+        req.header_cap = 0
+    }
     req.body = 0
     req.body_len = 0
     req.content_type = 0 as str
@@ -1740,26 +1774,25 @@ function HttpRequest http_request_new(str method, str url) {
     req.timeout_ms = 30000
     req.follow_redirects = 1
     req.config = 0
-    if req.header_buf != 0 {
-        mem.write8(req.header_buf, 0)
-    }
     return req
 }
 
 function void http_request_header(HttpRequest req, str name, str value) {
-    if req == 0 or req.header_buf == 0 {
+    if req == 0 or req.header_buf == 0 or name == 0 or value == 0 {
         return
     }
     let line = http_join4(name, ": ", value, "\r\n")
     let line_len = string_length(line)
+    let need_grow = req.header_len + line_len + 1 > req.header_cap
     let new_cap = http_buf_new_cap(req.header_len, req.header_cap, line_len)
-    let grown = http_buf_reserve(req.header_buf, req.header_len, req.header_cap, line_len)
-    req.header_buf = grown
-    req.header_cap = new_cap
-    if grown == 0 {
+    let old_buf = req.header_buf
+    let grown = http_buf_reserve(old_buf, req.header_len, req.header_cap, line_len)
+    if grown == 0 or (need_grow and grown == old_buf) {
         free(line)
         return
     }
+    req.header_buf = grown
+    req.header_cap = new_cap
     memcpy(grown + req.header_len, line as ptr, line_len)
     req.header_len = req.header_len + line_len
     mem.write8(grown + req.header_len, 0)
@@ -2184,9 +2217,9 @@ function str http_header_find(str block, str name) {
     let bp = block as ptr
     var line_start = 0
     while line_start < len {
-        // find end of this line
+        // find end of this line (supports both CRLF and LF-only)
         var line_end = line_start
-        while line_end < len and mem.read8(bp + line_end) != 13 {
+        while line_end < len and mem.read8(bp + line_end) != 13 and mem.read8(bp + line_end) != 10 {
             line_end++
         }
         // does "name:" start this line?
@@ -2291,7 +2324,7 @@ function HttpResponse http_head(str url) {
 
 // build a query string from parallel key/value arrays; values are percent-encoded
 function str http_build_query(ptr keys, ptr values, int count) {
-    if count <= 0 {
+    if count <= 0 or keys == 0 or values == 0 {
         return http_empty_text()
     }
     // first pass: total length
@@ -2348,7 +2381,9 @@ function str http_url_with_query(str url, str key, str value) {
     }
     let ek = http_url_encode(key)
     let ev = http_url_encode(value)
-    let result = http_join4(url, sep, ek, http_join2("=", ev))
+    let eq_ev = http_join2("=", ev)
+    let result = http_join4(url, sep, ek, eq_ev)
+    free(eq_ev)
     free(ek)
     free(ev)
     return result

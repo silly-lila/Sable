@@ -5,10 +5,16 @@ import text
 // - fs_read_text/fs_read_or return heap strings; caller must free.
 
 function str fs_read_text(str file_path) {
+    if file_path == 0 {
+        return 0 as str
+    }
     return read_file(file_path)
 }
 
 function int fs_write_text(str file_path, str body) {
+    if file_path == 0 || body == 0 {
+        return 0
+    }
     return write_file(file_path, body)
 }
 

@@ -122,7 +122,7 @@ function void strbuf_clear(StrBuf buf) {
 // grow the backing block so it can hold at least `needed` bytes. returns false on
 // allocation failure (the builder keeps its previous contents).
 function bool strbuf_reserve(StrBuf buf, int needed) {
-    if buf == 0 {
+    if buf == 0 || needed < 0 {
         return false
     }
     if needed <= buf.cap {
@@ -134,9 +134,15 @@ function bool strbuf_reserve(StrBuf buf, int needed) {
     }
     while want < needed {
         let previous = want
-        want = want + (want >> 1)
+        let step = want >> 1
+        if step <= 0 || want > 0x7FFFFFFFFFFFFFFF - step {
+            want = needed
+            break
+        }
+        want = want + step
         if want <= previous {
-            want = previous + 1
+            want = needed
+            break
         }
     }
     let ra = strbuf_heap_realloc() as HeapReAllocFn
@@ -153,8 +159,10 @@ function bool strbuf_reserve(StrBuf buf, int needed) {
     if block == 0 {
         return false
     }
-    if buf.data != 0 && buf.len > 0 {
-        memcpy(block, buf.data, buf.len)
+    if buf.data != 0 {
+        if buf.len > 0 {
+            memcpy(block, buf.data, buf.len)
+        }
         free(buf.data)
     }
     buf.data = block
@@ -215,7 +223,7 @@ function bool strbuf_append_slice(StrBuf buf, str text_value, int start, int cou
     if offset >= total || n <= 0 {
         return true
     }
-    if offset + n > total {
+    if n > total - offset {
         n = total - offset
     }
     if !strbuf_reserve(buf, buf.len + n) {

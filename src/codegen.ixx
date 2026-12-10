@@ -10280,6 +10280,16 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             pop_scope();
             return false;
         }
+        if (!current_scope_->defers.empty()) {
+            emit_.push(x64::Reg::RAX);
+            emit_.sub_imm(x64::Reg::RSP, 8);
+            if (!emit_defers_for_scope(current_scope_)) {
+                pop_scope();
+                return false;
+            }
+            emit_.add_smart(x64::Reg::RSP, 8);
+            emit_.pop(x64::Reg::RAX);
+        }
         pop_scope();
 
         std::size_t done_patch = emit_.jmp_rel32_placeholder();
@@ -10289,6 +10299,16 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         if (!generate_stmt_suite_value(*if_expr.else_block)) {
             pop_scope();
             return false;
+        }
+        if (!current_scope_->defers.empty()) {
+            emit_.push(x64::Reg::RAX);
+            emit_.sub_imm(x64::Reg::RSP, 8);
+            if (!emit_defers_for_scope(current_scope_)) {
+                pop_scope();
+                return false;
+            }
+            emit_.add_smart(x64::Reg::RSP, 8);
+            emit_.pop(x64::Reg::RAX);
         }
         pop_scope();
 
@@ -10314,6 +10334,16 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
         }
 
+        if (!current_scope_->defers.empty()) {
+            emit_.push(x64::Reg::RAX);
+            emit_.sub_imm(x64::Reg::RSP, 8);
+            if (!emit_defers_for_scope(current_scope_)) {
+                pop_scope();
+                return false;
+            }
+            emit_.add_smart(x64::Reg::RSP, 8);
+            emit_.pop(x64::Reg::RAX);
+        }
         pop_scope();
         return true;
     }
@@ -10841,12 +10871,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         std::size_t loop_start = emit_.buffer().pos();
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, idx_sym.stack_offset);
-        emit_.mov_load(x64::Reg::RCX, x64::Reg::RBP, end_sym.stack_offset);
-        emit_.cmp(x64::Reg::RAX, x64::Reg::RCX);
+        emit_.cmp_mem(x64::Reg::RAX, x64::Reg::RBP, end_sym.stack_offset);
         std::size_t jge_patch = emit_.jcc_rel32(x64::Emitter::CC_GE);
 
-        emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, src_sym.stack_offset);
-        emit_.lea_scaled(x64::Reg::RAX, x64::Reg::R11, x64::Reg::RAX, stride);
+        x64::Reg src_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+        emit_.mov_load(src_reg, x64::Reg::RBP, src_sym.stack_offset);
+        emit_.lea_scaled(x64::Reg::RAX, src_reg, x64::Reg::RAX, stride);
         if (!is_str_iter && !fixed_arr && !is_native_image_output()) {
             emit_.add_smart(x64::Reg::RAX, 8);
         }
@@ -10964,8 +10994,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         std::size_t loop_start = emit_.buffer().pos();
         
         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym.stack_offset);
-        emit_.mov_load(x64::Reg::RCX, x64::Reg::RBP, end_sym.stack_offset);
-        emit_.cmp(x64::Reg::RAX, x64::Reg::RCX);
+        emit_.cmp_mem(x64::Reg::RAX, x64::Reg::RBP, end_sym.stack_offset);
         std::size_t jge_patch = emit_.jcc_rel32(x64::Emitter::CC_GE);
         
         // body
@@ -11883,17 +11912,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     [[nodiscard]] bool emit_binary_into_with_rhs_mem(x64::Reg dst, ast::BinaryExpr::Op op, x64::Reg base, std::int32_t offset) {
         using Op = ast::BinaryExpr::Op;
         if (binary_type_is_float()) {
-            // float through reg path. R11 cannot hold the loaded rhs when dst is
-            // R11 (the load would wipe the lhs), so stage it through R10.
-            if (dst == x64::Reg::R11) {
-                emit_.push(x64::Reg::R10);
-                emit_.mov_load(x64::Reg::R10, base, offset);
-                bool ok = emit_binary_into_with_rhs_reg(dst, op, x64::Reg::R10);
-                emit_.pop(x64::Reg::R10);
-                return ok;
+            // pick a free scratch reg for rhs so we never clobber dst or a bound local
+            if (auto scratch = pick_scratch_reg({dst, base})) {
+                emit_.mov_load(*scratch, base, offset);
+                return emit_binary_into_with_rhs_reg(dst, op, *scratch);
             }
-            emit_.mov_load(x64::Reg::R11, base, offset);
-            return emit_binary_into_with_rhs_reg(dst, op, x64::Reg::R11);
+            x64::Reg spill = (dst == x64::Reg::R10) ? x64::Reg::R11 : x64::Reg::R10;
+            emit_.push(spill);
+            emit_.mov_load(spill, base, offset);
+            bool ok = emit_binary_into_with_rhs_reg(dst, op, spill);
+            emit_.pop(spill);
+            return ok;
         }
         const bool is_unsigned = binary_type_is_unsigned();
         switch (op) {
@@ -11975,14 +12004,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 emit_.mov_smart(dst, imm);
                 return true;
             }
-            auto saved = dst == x64::Reg::RAX ? std::optional<x64::Reg>{} : std::optional<x64::Reg>{dst};
-            if (!generate_literal(it->second.value)) {
-                return false;
+            if (dst != x64::Reg::RAX) {
+                emit_.push(x64::Reg::RAX);
+                if (!generate_literal(it->second.value)) {
+                    emit_.pop(x64::Reg::RAX);
+                    return false;
+                }
+                emit_.mov(dst, x64::Reg::RAX);
+                emit_.pop(x64::Reg::RAX);
+                return true;
             }
-            if (saved && *saved != x64::Reg::RAX) {
-                emit_.mov(*saved, x64::Reg::RAX);
-            }
-            return true;
+            return generate_literal(it->second.value);
         }
 
         auto it = globals_.find(ident.name);
@@ -14369,9 +14401,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 emit_.movzx_byte(x64::Reg::RAX, x64::Reg::RAX);
                 break;
             }
-            case Op::BitNot:
+            case Op::BitNot: {
+                auto op_type = infer_expr_type(*un.operand);
+                if (op_type && op_type->is_float()) {
+                    error("bitwise not (~) is not supported on floating-point values");
+                    return false;
+                }
                 emit_.not_(x64::Reg::RAX);
                 break;
+            }
             case Op::Deref: {
                 // refuse to dereference a value that is statically an integer: this is
                 // always a bug (the integer is treated as an address) and would fault.
@@ -14388,18 +14426,32 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (!emit_load_typed_from_address_in_rax(*ptr->pointee)) return false;
                         break;
                     }
+                    if (auto* arr = std::get_if<ArrayType>(&t.kind); arr && arr->element) {
+                        if (!emit_load_typed_from_address_in_rax(*arr->element)) return false;
+                        break;
+                    }
                 }
                 emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, 0);
                 break;
             }
             case Op::AddrOf:
             case Op::AddrOfMut:
-                // For identifiers, load the address
+                // for identifiers, flush bound reg if needed and load address
                 if (un.operand->is<ast::IdentExpr>()) {
                     const auto& ident = un.operand->as<ast::IdentExpr>();
                     Symbol* sym = current_scope_->lookup(ident.name);
                     if (sym) {
+                        if (auto bound = lookup_bound_reg(sym)) {
+                            emit_.mov_store(x64::Reg::RBP, sym->stack_offset, *bound);
+                        }
                         emit_.lea(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
+                    } else if (auto git = globals_.find(ident.name); git != globals_.end() && has_global_slot_) {
+                        if (!emit_load_global_base_ptr(x64::Reg::RAX)) return false;
+                        std::int32_t global_offset = 0;
+                        if (!checked_global_offset(ident.name, git->second.offset, global_offset)) return false;
+                        if (global_offset != 0) {
+                            emit_.add_smart(x64::Reg::RAX, global_offset);
+                        }
                     } else {
                         std::string resolved_name = resolve_function_name(ident.name);
                         auto fn_it = functions_.find(resolved_name);
@@ -14436,8 +14488,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
                     }
                     if (sym->type.is_float()) {
-                        emit_.mov_imm64(x64::Reg::R11, 0x3FF0000000000000ULL); // 1.0
-                        emit_sse_scalar_double_op(x64::Reg::RAX, x64::Reg::R11, un.op == Op::PreInc ? 0x58 : 0x5C);
+                        x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                        bool save_one = reg_is_bound(one_reg);
+                        if (save_one) emit_.push(one_reg);
+                        emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL); // 1.0
+                        emit_sse_scalar_double_op(x64::Reg::RAX, one_reg, un.op == Op::PreInc ? 0x58 : 0x5C);
+                        if (save_one) emit_.pop(one_reg);
                     } else {
                         emit_.add_smart(x64::Reg::RAX, un.op == Op::PreInc ? 1 : -1);
                         emit_truncate_or_extend_rax(sym->type);

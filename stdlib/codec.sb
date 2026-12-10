@@ -31,7 +31,7 @@ function int codec_hex_char_value(int ch) {
 
 // number of characters hex_encode_bytes will produce
 function int codec_hex_encoded_len(int len) {
-    if len <= 0 {
+    if len <= 0 || len > 0x3FFFFFFFFFFFFFFE {
         return 0
     }
     return len * 2
@@ -42,7 +42,7 @@ function int codec_hex_decoded_len(int len) {
     if len <= 0 {
         return 0
     }
-    return (len + 1) / 2
+    return ((len - 1) / 2) + 1
 }
 
 // encode bytes as lowercase hex into a caller buffer. returns chars written.
@@ -230,7 +230,11 @@ function int codec_b64_encoded_len(int len) {
     if len <= 0 {
         return 0
     }
-    return ((len + 2) / 3) * 4
+    let groups = ((len - 1) / 3) + 1
+    if groups > 0x1FFFFFFFFFFFFFFE {
+        return 0
+    }
+    return groups * 4
 }
 
 // upper bound on bytes a base64 string of `chars` characters can decode to
@@ -238,7 +242,11 @@ function int codec_b64_decoded_len(int chars) {
     if chars <= 0 {
         return 0
     }
-    return ((chars + 3) / 4) * 3
+    let groups = ((chars - 1) / 4) + 1
+    if groups > 0x2AAAAAAAAAAAAA99 {
+        return 0
+    }
+    return groups * 3
 }
 
 // encode bytes as standard base64 with '=' padding. returns chars written.

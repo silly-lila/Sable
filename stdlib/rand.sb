@@ -5,17 +5,17 @@ import time
 var rand_state: int = 0
 
 function int rand_seed(int seed) {
-    var z = seed
+    var z = seed as u64
     if z == 0 {
         z = 1
     }
-    z = (z ^ (z >> 30)) * -4658895280553007687
-    z = (z ^ (z >> 27)) * -7723592293110705685
+    z = (z ^ (z >> 30)) * (-4658895280553007687 as u64)
+    z = (z ^ (z >> 27)) * (-7723592293110705685 as u64)
     z = z ^ (z >> 31)
     if z == 0 {
         z = 1
     }
-    rand_state = z
+    rand_state = z as int
     return rand_state
 }
 
@@ -28,15 +28,15 @@ function int rand_next() {
         rand_seed_auto()
     }
 
-    var x = rand_state
+    var x = rand_state as u64
     x = x ^ (x >> 12)
     x = x ^ (x << 25)
     x = x ^ (x >> 27)
     if x == 0 {
         x = 1
     }
-    rand_state = x
-    let mixed = x * 0x2545F4914F6CDD1D
+    rand_state = x as int
+    let mixed = (x * (0x2545F4914F6CDD1D as u64)) as int
     return mixed & 0x7FFFFFFFFFFFFFFF
 }
 
@@ -44,8 +44,9 @@ function int rand_range(int low, int high) {
     if high <= low {
         return low
     }
-    let span = high - low
-    return low + (rand_next() % span)
+    let span = (high as u64) - (low as u64)
+    let rem = ((rand_next() as u64) % span) as int
+    return low + rem
 }
 
 function bool rand_bool() {

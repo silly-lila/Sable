@@ -108,13 +108,13 @@ function i64 hash_crc32(str text_value) {
 // splitmix64 finalizer: avalanches every input bit across the output. This is
 // the step that makes a sequential id usable as a hash table index.
 function i64 hash_mix_i64(i64 value) {
-    var x = value
+    var x = value as u64
     x = x ^ (x >> 33)
-    x = x * HASH_MIX_MUL1
+    x = x * (HASH_MIX_MUL1 as u64)
     x = x ^ (x >> 29)
-    x = x * HASH_MIX_MUL2
+    x = x * (HASH_MIX_MUL2 as u64)
     x = x ^ (x >> 32)
-    return x
+    return x as i64
 }
 
 // Combine two hashes into one. Order matters, so (a, b) and (b, a) differ.

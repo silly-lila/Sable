@@ -367,11 +367,17 @@ function str json_parse_string_raw(JsonCursor cursor) {
                     return 0 as str
                 }
 
-                if codepoint >= 55296 and codepoint <= 56319 and cursor.index + 1 < total and mem.read8(p + cursor.index) == 92 and mem.read8(p + cursor.index + 1) == 117 {
-                    cursor.index = cursor.index + 2
-                    let low = json_hex4(cursor)
-                    if low >= 56320 and low <= 57343 {
-                        codepoint = 65536 + ((codepoint - 55296) << 10) + (low - 56320)
+                if codepoint >= 55296 and codepoint <= 56319 {
+                    if cursor.index + 1 < total and mem.read8(p + cursor.index) == 92 and mem.read8(p + cursor.index + 1) == 117 {
+                        cursor.index = cursor.index + 2
+                        let low = json_hex4(cursor)
+                        if low >= 56320 and low <= 57343 {
+                            codepoint = 65536 + ((codepoint - 55296) << 10) + (low - 56320)
+                        } else {
+                            free(out_buf)
+                            json_fail(cursor)
+                            return 0 as str
+                        }
                     } else {
                         free(out_buf)
                         json_fail(cursor)
@@ -490,6 +496,14 @@ function void json_append_child(JsonValue parent, JsonValue child) {
 }
 
 function JsonValue json_parse_value(JsonCursor cursor) {
+    return json_parse_value_depth(cursor, 0)
+}
+
+function JsonValue json_parse_value_depth(JsonCursor cursor, int depth) {
+    if depth > 512 {
+        json_fail(cursor)
+        return 0 as JsonValue
+    }
     json_skip_ws_cursor(cursor)
     if !json_cursor_is_ok(cursor) {
         return 0 as JsonValue
@@ -546,7 +560,7 @@ function JsonValue json_parse_value(JsonCursor cursor) {
                 return 0 as JsonValue
             }
 
-            let child = json_parse_value(cursor)
+            let child = json_parse_value_depth(cursor, depth + 1)
             if child == 0 {
                 free(key_name)
                 json_free(obj)
@@ -593,7 +607,7 @@ function JsonValue json_parse_value(JsonCursor cursor) {
 
         var done = false
         while json_cursor_is_ok(cursor) and !done {
-            let child = json_parse_value(cursor)
+            let child = json_parse_value_depth(cursor, depth + 1)
             if child == 0 {
                 json_free(arr)
                 return 0 as JsonValue
@@ -628,9 +642,11 @@ function JsonValue json_parse_value(JsonCursor cursor) {
             return 0 as JsonValue
         }
         let value_node = json_new(JSON_KIND_BOOL)
-        if value_node != 0 {
-            value_node.bool_value = 1
+        if value_node == 0 {
+            json_fail(cursor)
+            return 0 as JsonValue
         }
+        value_node.bool_value = 1
         return value_node
     }
 
@@ -640,9 +656,11 @@ function JsonValue json_parse_value(JsonCursor cursor) {
             return 0 as JsonValue
         }
         let value_node = json_new(JSON_KIND_BOOL)
-        if value_node != 0 {
-            value_node.bool_value = 0
+        if value_node == 0 {
+            json_fail(cursor)
+            return 0 as JsonValue
         }
+        value_node.bool_value = 0
         return value_node
     }
 
@@ -651,7 +669,11 @@ function JsonValue json_parse_value(JsonCursor cursor) {
             json_fail(cursor)
             return 0 as JsonValue
         }
-        return json_new(JSON_KIND_NULL)
+        let value_node = json_new(JSON_KIND_NULL)
+        if value_node == 0 {
+            json_fail(cursor)
+        }
+        return value_node
     }
 
     if ch == 45 or ascii_is_digit(ch) {
@@ -932,19 +954,30 @@ function str json_quote_string(str raw_text) {
 }
 
 function str json_append_keep(str left, str right) {
-    let out = string_append(left, right)
-    free(left)
+    var l = left
+    var r = right
+    if l == 0 { l = "" }
+    if r == 0 { r = "" }
+    let out = string_append(l, r)
+    if left != 0 { free(left) }
     return out
 }
 
 function str json_append_take(str left, str right) {
-    let out = string_append(left, right)
-    free(left)
-    free(right)
+    var l = left
+    var r = right
+    if l == 0 { l = "" }
+    if r == 0 { r = "" }
+    let out = string_append(l, r)
+    if left != 0 { free(left) }
+    if right != 0 { free(right) }
     return out
 }
 
 internal function bool json_buf_reserve(JsonStrBuf buf, int extra) {
+    if buf == 0 || extra < 0 || extra > 0x7FFFFFFFFFFFFFFE - buf.len {
+        return false
+    }
     let needed = buf.len + extra + 1
     if needed <= buf.cap {
         return true
@@ -954,6 +987,10 @@ internal function bool json_buf_reserve(JsonStrBuf buf, int extra) {
         new_cap = 64
     }
     while new_cap < needed {
+        if new_cap > 0x3FFFFFFFFFFFFFFF {
+            new_cap = needed
+            break
+        }
         new_cap = new_cap * 2
     }
     let next_data = malloc(new_cap)
