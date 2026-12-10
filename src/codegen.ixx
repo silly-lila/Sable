@@ -655,6 +655,7 @@ private:
 
     struct FunctionSavedLocalPlan {
         std::vector<std::pair<std::string, x64::Reg>> locals;
+        std::unordered_map<std::string, x64::Reg> param_regs;
         std::vector<x64::Reg> save_regs;
         std::size_t prefix_count = 0;
     };
@@ -715,6 +716,7 @@ private:
     std::unordered_map<std::string, x64::Reg> pending_named_register_bindings_;
     std::vector<std::unordered_set<std::string>> bound_stack_elision_names_;
     std::vector<x64::Reg> current_function_saved_regs_;
+    std::unordered_set<const Symbol*> non_null_locals_;
     Type current_function_return_type_;
     bool has_current_function_return_type_ = false;
     bool current_function_return_seen_ = false;
@@ -1521,6 +1523,7 @@ private:
                 owned_locals_.erase(&sym);
                 accumulator_inductions_.erase(&sym);
                 counter_inductions_.erase(&sym);
+                non_null_locals_.erase(&sym);
             }
             current_scope_ = current_scope_->parent;
         }
@@ -1536,6 +1539,7 @@ private:
                 owned_locals_.erase(&sym);
                 accumulator_inductions_.erase(&sym);
                 counter_inductions_.erase(&sym);
+                non_null_locals_.erase(&sym);
             }
             scopes_.pop_back();
             current_scope_ = parent;
@@ -1803,7 +1807,10 @@ private:
     }
 
     [[nodiscard]] bool patch_scope_frame(std::size_t patch_site, std::size_t scope_mark, std::size_t save_reg_count = 0) {
-        std::size_t alloc = x64::Emitter::aligned_stack_allocation(scope_frame_size(scope_mark), save_reg_count);
+        std::size_t frame_bytes = scope_frame_size(scope_mark);
+        std::size_t save_bytes = save_reg_count * 8;
+        std::size_t local_bytes = frame_bytes > save_bytes ? (frame_bytes - save_bytes) : 0;
+        std::size_t alloc = x64::Emitter::aligned_stack_allocation(local_bytes, save_reg_count);
         if (alloc > static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())) {
             error("stack frame is too large to encode safely");
             return false;
@@ -4576,6 +4583,7 @@ private:
 
     [[nodiscard]] bool try_make_function_saved_local_plan(const ast::FnDecl& fn, FunctionSavedLocalPlan& plan) {
         plan.locals.clear();
+        plan.param_regs.clear();
         plan.save_regs.clear();
         plan.prefix_count = 0;
 
@@ -4593,28 +4601,36 @@ private:
             x64::Reg::RDI,
         };
 
+        auto type_is_gp_reg_eligible = [&](const Type& t) -> bool {
+            auto resolved = canonicalize_type(t);
+            const Type& rt = resolved ? *resolved : t;
+            if (rt.is_float() || rt.is_void()) return false;
+            if (std::holds_alternative<StructType>(rt.kind)) return false;
+            if (std::holds_alternative<ArrayType>(rt.kind)) return false;
+            if (auto name = get_struct_name(rt)) {
+                auto it = structs_.find(*name);
+                if (it != structs_.end() && !it->second.is_view) return false;
+            }
+            return true;
+        };
+
         const auto& body = fn.body_ref();
+        std::unordered_map<std::string, std::size_t> decl_counts;
+        std::unordered_set<std::string> param_set;
+        std::unordered_set<std::string> eligible_set;
         std::vector<std::string> candidate_names;
-        std::unordered_set<std::string> candidate_set;
-        for (const auto& stmt : body) {
-            if (!stmt->is<ast::LetStmt>()) {
-                break;
-            }
-            const auto& let = stmt->as<ast::LetStmt>();
-            if (!let_init_is_saved_local_candidate(let)) {
-                break;
-            }
-            plan.prefix_count++;
-            if (!let.init->is<ast::StructExpr>() && candidate_set.insert(let.name).second) {
-                candidate_names.push_back(let.name);
+
+        for (const auto& p : fn.params) {
+            decl_counts[p.name]++;
+            if (type_is_gp_reg_eligible(p.type)) {
+                param_set.insert(p.name);
+                if (eligible_set.insert(p.name).second) {
+                    candidate_names.push_back(p.name);
+                }
             }
         }
 
-        if (candidate_names.empty()) {
-            plan.prefix_count = 0;
-            return false;
-        }
-
+        bool has_parallel_for = false;
         std::unordered_map<std::string, std::uint64_t> weighted_uses;
         std::unordered_set<std::string> address_taken;
         std::function<void(const ast::Expr&, std::uint64_t)> scan_expr;
@@ -4623,9 +4639,7 @@ private:
         scan_expr = [&](const ast::Expr& expr, std::uint64_t weight) {
             std::visit(overloaded{
                 [&](const ast::IdentExpr& e) {
-                    if (candidate_set.contains(e.name)) {
-                        weighted_uses[e.name] += weight;
-                    }
+                    weighted_uses[e.name] += weight;
                 },
                 [&](const ast::UnaryExpr& e) {
                     if ((e.op == ast::UnaryExpr::Op::AddrOf || e.op == ast::UnaryExpr::Op::AddrOfMut) &&
@@ -4676,6 +4690,19 @@ private:
         scan_stmt = [&](const ast::Stmt& stmt, std::uint64_t weight) {
             std::visit(overloaded{
                 [&](const ast::LetStmt& s) {
+                    decl_counts[s.name]++;
+                    bool ok = s.init && !s.init->is<ast::StructExpr>() && !s.init->is<ast::ArrayExpr>();
+                    if (ok && s.type) {
+                        ok = type_is_gp_reg_eligible(*s.type);
+                    }
+                    if (ok && s.init && s.init->is<ast::LiteralExpr>()) {
+                        if (std::holds_alternative<double>(s.init->as<ast::LiteralExpr>().value)) {
+                            ok = false;
+                        }
+                    }
+                    if (ok && eligible_set.insert(s.name).second) {
+                        candidate_names.push_back(s.name);
+                    }
                     if (s.init) {
                         scan_expr(*s.init, weight);
                     }
@@ -4726,19 +4753,15 @@ private:
                     }
                 },
                 [&](const ast::ForStmt& s) {
+                    decl_counts[s.name]++;
                     std::uint64_t loop_w = weight < (1ULL << 48) ? weight * 16 : weight;
-                    scan_expr(*s.iterable, weight);
+                    if (s.iterable) scan_expr(*s.iterable, weight);
                     for (const auto& inner : s.body) {
                         scan_stmt(*inner, loop_w);
                     }
                 },
-                [&](const ast::ParallelForStmt& s) {
-                    std::uint64_t loop_w = weight < (1ULL << 48) ? weight * 16 : weight;
-                    scan_expr(*s.start, weight);
-                    scan_expr(*s.end, weight);
-                    for (const auto& inner : s.body) {
-                        scan_stmt(*inner, loop_w);
-                    }
+                [&](const ast::ParallelForStmt&) {
+                    has_parallel_for = true;
                 },
                 [&](const ast::BlockStmt& s) {
                     for (const auto& inner : s.block.stmts) {
@@ -4752,14 +4775,17 @@ private:
             }, stmt.kind);
         };
 
-        for (std::size_t i = plan.prefix_count; i < body.size(); ++i) {
-            scan_stmt(*body[i], 1);
+        for (const auto& stmt : body) {
+            scan_stmt(*stmt, 1);
+            if (has_parallel_for) {
+                return false;
+            }
         }
 
         std::vector<std::string> ranked;
         ranked.reserve(candidate_names.size());
         for (const auto& name : candidate_names) {
-            if (!address_taken.contains(name)) {
+            if (decl_counts[name] == 1 && !address_taken.contains(name) && weighted_uses[name] >= 2) {
                 ranked.push_back(name);
             }
         }
@@ -4770,15 +4796,15 @@ private:
         std::size_t count = std::min(ranked.size(), kSavedCandidates.size());
         for (std::size_t i = 0; i < count; ++i) {
             auto reg = kSavedCandidates[i];
-            plan.locals.push_back({ranked[i], reg});
+            if (param_set.contains(ranked[i])) {
+                plan.param_regs[ranked[i]] = reg;
+            } else {
+                plan.locals.push_back({ranked[i], reg});
+            }
             plan.save_regs.push_back(reg);
         }
 
-        if (plan.locals.empty()) {
-            plan.prefix_count = 0;
-            return false;
-        }
-        return true;
+        return !plan.save_regs.empty();
     }
 
     [[nodiscard]] static bool expr_has_only_local_side_effects(const ast::Expr& expr, const std::unordered_set<std::string>& locals) {
@@ -5006,6 +5032,7 @@ private:
         register_bindings_.clear();
         pending_named_register_bindings_.clear();
         current_function_saved_regs_.clear();
+        non_null_locals_.clear();
         bool pushed_function_bound_elision = false;
         if (use_leaf_plan) {
             pending_named_register_bindings_ = leaf_plan.local_regs;
@@ -5018,9 +5045,13 @@ private:
             }
         } else if (use_saved_local_plan) {
             current_function_saved_regs_ = saved_local_plan.save_regs;
-            if (!saved_local_plan.locals.empty()) {
+            current_scope_->next_offset = -8 * static_cast<std::int32_t>(current_function_saved_regs_.size() + 1);
+            if (!saved_local_plan.locals.empty() || !saved_local_plan.param_regs.empty()) {
                 bound_stack_elision_names_.push_back({});
                 for (const auto& [name, _] : saved_local_plan.locals) {
+                    bound_stack_elision_names_.back().insert(name);
+                }
+                for (const auto& [name, _] : saved_local_plan.param_regs) {
                     bound_stack_elision_names_.back().insert(name);
                 }
                 pushed_function_bound_elision = true;
@@ -5073,6 +5104,13 @@ private:
                         return false;
                     }
                 }
+                if (use_saved_local_plan) {
+                    if (auto reg_it = saved_local_plan.param_regs.find(param.name); reg_it != saved_local_plan.param_regs.end()) {
+                        register_bindings_[&sym] = reg_it->second;
+                        emit_.mov(reg_it->second, x64::Reg::RAX);
+                        continue;
+                    }
+                }
                 emit_.mov_store(x64::Reg::RBP, sym.stack_offset, x64::Reg::RAX);
             } else {
                 // stack params: caller puts them at [RSP+32+(i-4)*8] before call
@@ -5088,34 +5126,24 @@ private:
                         return false;
                     }
                 }
+                if (use_saved_local_plan) {
+                    if (auto reg_it = saved_local_plan.param_regs.find(param.name); reg_it != saved_local_plan.param_regs.end()) {
+                        register_bindings_[&sym] = reg_it->second;
+                        emit_.mov(reg_it->second, x64::Reg::RAX);
+                        continue;
+                    }
+                }
                 emit_.mov_store(x64::Reg::RBP, sym.stack_offset, x64::Reg::RAX);
             }
         }
 
         bool body_ok = true;
         if (use_saved_local_plan) {
-            std::unordered_map<std::string, x64::Reg> saved_reg_map;
-            saved_reg_map.reserve(saved_local_plan.locals.size());
             for (const auto& [name, reg] : saved_local_plan.locals) {
-                saved_reg_map[name] = reg;
+                pending_named_register_bindings_[name] = reg;
             }
-            for (std::size_t i = 0; i < saved_local_plan.prefix_count; ++i) {
-                const auto& let = body[i]->as<ast::LetStmt>();
-                if (auto it = saved_reg_map.find(let.name); it != saved_reg_map.end()) {
-                    pending_named_register_bindings_[let.name] = it->second;
-                }
-                Symbol* sym = define_let_symbol(let);
-                if (!sym || !emit_let_init(let, *sym)) {
-                    body_ok = false;
-                    break;
-                }
-                update_owned_local_after_store(sym, let.init.get());
-                pending_named_register_bindings_.erase(let.name);
-            }
+            body_ok = generate_stmt_list(body);
             pending_named_register_bindings_.clear();
-            if (body_ok) {
-                body_ok = generate_stmt_list_from(body, saved_local_plan.prefix_count);
-            }
         } else {
             body_ok = generate_stmt_list(body);
         }
@@ -6436,7 +6464,14 @@ private:
             return nullptr;
         }
         if (auto it = pending_named_register_bindings_.find(let.name); it != pending_named_register_bindings_.end()) {
-            register_bindings_[&sym] = it->second;
+            bool gp_ok = !stack_struct_locals_.contains(&sym) &&
+                         !sym.type.is_float() &&
+                         !sym.type.is_void() &&
+                         !std::holds_alternative<ArrayType>(sym.type.kind) &&
+                         !std::holds_alternative<StructType>(sym.type.kind);
+            if (gp_ok) {
+                register_bindings_[&sym] = it->second;
+            }
         }
         // track the element count of fixed-size array bindings so a literal index
         // can be bounds-checked at compile time
@@ -10209,23 +10244,33 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             owned_locals_ = before_state;
         }
 
-        std::size_t jz_patch = 0;
-        if (!emit_condition_false_jump(*if_stmt.condition, jz_patch)) return false;
+        std::vector<std::size_t> false_patches;
+        if (!emit_condition_false_jumps(*if_stmt.condition, false_patches)) return false;
+
+        std::vector<const Symbol*> then_non_null;
+        collect_null_checked_symbols(*if_stmt.condition, false, then_non_null);
+        std::vector<const Symbol*> after_non_null;
+        collect_null_checked_symbols(*if_stmt.condition, true, after_non_null);
+        auto saved_non_null = non_null_locals_;
+        for (const Symbol* sym : then_non_null) non_null_locals_.insert(sym);
 
         owned_locals_ = before_state;
         push_scope();
         if (!generate_stmt_list(if_stmt.then_block)) {
+            non_null_locals_ = std::move(saved_non_null);
             pop_scope();
             return false;
         }
         bool then_returns = suite_guarantees_return(if_stmt.then_block);
         if (!then_returns) {
             if (!emit_defers_for_scope(current_scope_)) {
+                non_null_locals_ = std::move(saved_non_null);
                 pop_scope();
                 return false;
             }
         }
         pop_scope();
+        non_null_locals_ = std::move(saved_non_null);
         auto then_state = owned_locals_;
 
         std::vector<std::unordered_map<const Symbol*, OwnedLocalState>> continuing_states;
@@ -10235,29 +10280,43 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         if (if_stmt.has_else()) {
             std::size_t jmp_patch = emit_.jmp_rel32_placeholder();
-            emit_.patch_jump(jz_patch);
+            for (std::size_t patch : false_patches) emit_.patch_jump(patch);
+
+            auto saved_else_non_null = non_null_locals_;
+            for (const Symbol* sym : after_non_null) non_null_locals_.insert(sym);
 
             owned_locals_ = before_state;
             push_scope();
             if (!generate_stmt_list(*if_stmt.else_block)) {
+                non_null_locals_ = std::move(saved_else_non_null);
                 pop_scope();
                 return false;
             }
             bool else_returns = suite_guarantees_return(*if_stmt.else_block);
             if (!else_returns) {
                 if (!emit_defers_for_scope(current_scope_)) {
+                    non_null_locals_ = std::move(saved_else_non_null);
                     pop_scope();
                     return false;
                 }
             }
             pop_scope();
+            non_null_locals_ = std::move(saved_else_non_null);
             if (!else_returns) {
                 continuing_states.push_back(owned_locals_);
+            }
+            if (then_returns && !else_returns) {
+                for (const Symbol* sym : after_non_null) non_null_locals_.insert(sym);
+            } else if (!then_returns && else_returns) {
+                for (const Symbol* sym : then_non_null) non_null_locals_.insert(sym);
             }
 
             emit_.patch_jump(jmp_patch);
         } else {
-            emit_.patch_jump(jz_patch);
+            for (std::size_t patch : false_patches) emit_.patch_jump(patch);
+            if (then_returns) {
+                for (const Symbol* sym : after_non_null) non_null_locals_.insert(sym);
+            }
             continuing_states.push_back(before_state);
         }
 
@@ -10272,8 +10331,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return false;
         }
 
-        std::size_t jz_patch = 0;
-        if (!emit_condition_false_jump(*if_expr.condition, jz_patch)) return false;
+        std::vector<std::size_t> jz_patches;
+        if (!emit_condition_false_jumps(*if_expr.condition, jz_patches)) return false;
 
         push_scope();
         if (!generate_stmt_suite_value(if_expr.then_block)) {
@@ -10293,7 +10352,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         pop_scope();
 
         std::size_t done_patch = emit_.jmp_rel32_placeholder();
-        emit_.patch_jump(jz_patch);
+        for (std::size_t p : jz_patches) emit_.patch_jump(p);
 
         push_scope();
         if (!generate_stmt_suite_value(*if_expr.else_block)) {
@@ -10378,8 +10437,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         continue_patches_.push_back({});
         std::size_t loop_start = emit_.buffer().pos();
 
-        std::size_t jz_patch = 0;
-        if (!emit_condition_false_jump(*while_stmt.condition, jz_patch)) return false;
+        std::vector<std::size_t> jz_patches;
+        if (!emit_condition_false_jumps(*while_stmt.condition, jz_patches)) return false;
 
         // Body (with new scope)
         push_scope();
@@ -10409,7 +10468,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         emit_jmp_rel32_to(loop_start);
 
         // Patch the jz to here (end)
-        emit_.patch_jump(jz_patch);
+        for (std::size_t p : jz_patches) emit_.patch_jump(p);
 
         // Patch all breaks
         for (std::size_t patch : break_patches_.back()) {
@@ -11191,7 +11250,86 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return false_branch_cc(op);
     }
 
-    [[nodiscard]] bool emit_condition_false_jump(const ast::Expr& condition, std::size_t& jump_patch) {
+    [[nodiscard]] bool emit_condition_false_jumps(const ast::Expr& condition, std::vector<std::size_t>& false_patches) {
+        if (auto* un = std::get_if<ast::UnaryExpr>(&condition.kind); un && un->op == ast::UnaryExpr::Op::Not) {
+            return emit_condition_true_jumps(*un->operand, false_patches);
+        }
+        if (auto* bin = std::get_if<ast::BinaryExpr>(&condition.kind)) {
+            if (bin->op == ast::BinaryExpr::Op::And) {
+                if (!emit_condition_false_jumps(*bin->lhs, false_patches)) return false;
+                return emit_condition_false_jumps(*bin->rhs, false_patches);
+            }
+            if (bin->op == ast::BinaryExpr::Op::Or) {
+                std::vector<std::size_t> true_patches;
+                if (!emit_condition_true_jumps(*bin->lhs, true_patches)) return false;
+                if (!emit_condition_false_jumps(*bin->rhs, false_patches)) return false;
+                for (std::size_t patch : true_patches) emit_.patch_jump(patch);
+                return true;
+            }
+        }
+        std::size_t patch = 0;
+        if (!emit_condition_false_jump(condition, patch, false)) return false;
+        false_patches.push_back(patch);
+        return true;
+    }
+
+    [[nodiscard]] bool emit_condition_true_jumps(const ast::Expr& condition, std::vector<std::size_t>& true_patches) {
+        if (auto* un = std::get_if<ast::UnaryExpr>(&condition.kind); un && un->op == ast::UnaryExpr::Op::Not) {
+            return emit_condition_false_jumps(*un->operand, true_patches);
+        }
+        if (auto* bin = std::get_if<ast::BinaryExpr>(&condition.kind)) {
+            if (bin->op == ast::BinaryExpr::Op::Or) {
+                if (!emit_condition_true_jumps(*bin->lhs, true_patches)) return false;
+                return emit_condition_true_jumps(*bin->rhs, true_patches);
+            }
+            if (bin->op == ast::BinaryExpr::Op::And) {
+                std::vector<std::size_t> false_patches;
+                if (!emit_condition_false_jumps(*bin->lhs, false_patches)) return false;
+                if (!emit_condition_true_jumps(*bin->rhs, true_patches)) return false;
+                for (std::size_t patch : false_patches) emit_.patch_jump(patch);
+                return true;
+            }
+        }
+        std::size_t patch = 0;
+        if (!emit_condition_false_jump(condition, patch, true)) return false;
+        true_patches.push_back(patch);
+        return true;
+    }
+
+    void collect_null_checked_symbols(const ast::Expr& expr, bool want_eq_zero, std::vector<const Symbol*>& out) const {
+        if (!current_scope_) return;
+        auto* bin = std::get_if<ast::BinaryExpr>(&expr.kind);
+        if (!bin) return;
+        if (want_eq_zero && bin->op == ast::BinaryExpr::Op::Or) {
+            collect_null_checked_symbols(*bin->lhs, true, out);
+            collect_null_checked_symbols(*bin->rhs, true, out);
+            return;
+        }
+        if (!want_eq_zero && bin->op == ast::BinaryExpr::Op::And) {
+            collect_null_checked_symbols(*bin->lhs, false, out);
+            collect_null_checked_symbols(*bin->rhs, false, out);
+            return;
+        }
+        bool match_op = (want_eq_zero && bin->op == ast::BinaryExpr::Op::Eq) ||
+                        (!want_eq_zero && bin->op == ast::BinaryExpr::Op::Ne);
+        if (!match_op) return;
+        const ast::IdentExpr* id = nullptr;
+        std::int64_t imm = 0;
+        if (bin->lhs->is<ast::IdentExpr>() && try_get_i64_immediate(*bin->rhs, imm) && imm == 0) {
+            id = &bin->lhs->as<ast::IdentExpr>();
+        } else if (bin->rhs->is<ast::IdentExpr>() && try_get_i64_immediate(*bin->lhs, imm) && imm == 0) {
+            id = &bin->rhs->as<ast::IdentExpr>();
+        }
+        if (!id || current_scope_->lookup_inline(id->name)) return;
+        if (Symbol* sym = current_scope_->lookup(id->name); sym && !sym->is_mut) {
+            out.push_back(sym);
+        }
+    }
+
+    [[nodiscard]] bool emit_condition_false_jump(const ast::Expr& condition, std::size_t& jump_patch, bool jump_on_true = false) {
+        auto pick_cc = [jump_on_true](std::uint8_t false_cc) -> std::uint8_t {
+            return jump_on_true ? static_cast<std::uint8_t>(false_cc ^ 1) : false_cc;
+        };
         if (auto* bin = std::get_if<ast::BinaryExpr>(&condition.kind)) {
             if (!validate_binary_operands(*bin)) {
                 return false;
@@ -11202,7 +11340,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (binary_type_is_float()) {
                 if (!generate_expr(condition)) return false;
                 emit_.test(x64::Reg::RAX, x64::Reg::RAX);
-                jump_patch = emit_.jcc_rel32(x64::Emitter::CC_E);
+                jump_patch = emit_.jcc_rel32(pick_cc(x64::Emitter::CC_E));
                 return true;
             }
             if (auto false_cc = false_branch_cc_for_current_type(bin->op)) {
@@ -11219,11 +11357,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (sym) {
                             if (auto bound = lookup_bound_reg(sym)) {
                                 emit_.cmp_smart_imm(*bound, rhs_imm);
-                                jump_patch = emit_.jcc_rel32(*false_cc);
+                                jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                                 return true;
                             }
                             emit_.cmp_mem_imm(x64::Reg::RBP, sym->stack_offset, static_cast<std::int32_t>(rhs_imm));
-                            jump_patch = emit_.jcc_rel32(*false_cc);
+                            jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
                         }
                     }
@@ -11235,12 +11373,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         const auto& lhs_field = bin->lhs->as<ast::FieldExpr>();
                         if (try_stack_struct_field_offset(lhs_field, mem_off)) {
                             emit_.cmp_mem_imm(x64::Reg::RBP, mem_off, static_cast<std::int32_t>(rhs_imm));
-                            jump_patch = emit_.jcc_rel32(*false_cc);
+                            jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
                         }
                         if (try_bound_struct_field_operand(lhs_field, mem_base, mem_off)) {
                             emit_.cmp_mem_imm(mem_base, mem_off, static_cast<std::int32_t>(rhs_imm));
-                            jump_patch = emit_.jcc_rel32(*false_cc);
+                            jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
                         }
                     }
@@ -11253,7 +11391,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (!generate_expr(*bin->lhs)) return false;
                         emit_.cmp_smart_imm(x64::Reg::RAX, rhs_imm);
                     }
-                    jump_patch = emit_.jcc_rel32(*false_cc);
+                    jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                     return true;
                 }
 
@@ -11283,7 +11421,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 if (auto lhs_bound = try_lookup_bound_for_ident(*bin->lhs)) {
                     if (auto rhs_bound = try_lookup_bound_for_ident(*bin->rhs)) {
                         emit_.cmp(*lhs_bound, *rhs_bound);
-                        jump_patch = emit_.jcc_rel32(*false_cc);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                         return true;
                     }
                     // lhs bound, rhs is something else
@@ -11294,7 +11432,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (try_stack_struct_field_offset(rhs_field, mem_off) ||
                             try_bound_struct_field_operand(rhs_field, mem_base, mem_off)) {
                             emit_.cmp_mem(*lhs_bound, mem_base, mem_off);
-                            jump_patch = emit_.jcc_rel32(*false_cc);
+                            jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
                         }
                     }
@@ -11307,12 +11445,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                             if (!lhs_reg) return false;
                             if (!generate_pure_expr_into(*bin->lhs, *lhs_reg)) return false;
                             emit_.cmp(*lhs_reg, *rhs_bound);
-                            jump_patch = emit_.jcc_rel32(*false_cc);
+                            jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
                         }
                         if (!generate_expr(*bin->lhs)) return false;
                         emit_.cmp(x64::Reg::RAX, *rhs_bound);
-                        jump_patch = emit_.jcc_rel32(*false_cc);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                         return true;
                     }
                 }
@@ -11328,7 +11466,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (!generate_pure_expr_into(*bin->lhs, *lhs_reg)) return false;
                         if (!generate_ident_into(bin->rhs->as<ast::IdentExpr>(), *rhs_reg)) return false;
                         emit_.cmp(*lhs_reg, *rhs_reg);
-                        jump_patch = emit_.jcc_rel32(*false_cc);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                         return true;
                     }
 
@@ -11337,7 +11475,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     if (!rhs_reg) return false;
                     if (!generate_ident_into(bin->rhs->as<ast::IdentExpr>(), *rhs_reg)) return false;
                     emit_.cmp(x64::Reg::RAX, *rhs_reg);
-                    jump_patch = emit_.jcc_rel32(*false_cc);
+                    jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                     return true;
                 }
 
@@ -11352,7 +11490,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         if (!lhs_reg) return false;
                         if (!generate_pure_expr_into(*bin->lhs, *lhs_reg)) return false;
                         emit_.cmp_mem(*lhs_reg, mem_base, mem_off);
-                        jump_patch = emit_.jcc_rel32(*false_cc);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                         return true;
                     }
                 }
@@ -11367,7 +11505,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     if (!generate_pure_expr_into(*bin->lhs, *lhs_reg)) return false;
                     if (!generate_pure_expr_into(*bin->rhs, *rhs_reg)) return false;
                     emit_.cmp(*lhs_reg, *rhs_reg);
-                    jump_patch = emit_.jcc_rel32(*false_cc);
+                    jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                     return true;
                 }
 
@@ -11381,7 +11519,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 }
                 emit_.pop(x64::Reg::RAX);
                 emit_.cmp(x64::Reg::RAX, *rhs_reg);
-                jump_patch = emit_.jcc_rel32(*false_cc);
+                jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                 return true;
             }
         }
@@ -11399,7 +11537,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (cond_is_float) emit_.add(x64::Reg::RAX, x64::Reg::RAX);
             else emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         }
-        jump_patch = emit_.jcc_rel32(x64::Emitter::CC_E);
+        jump_patch = emit_.jcc_rel32(pick_cc(x64::Emitter::CC_E));
         return true;
     }
 
@@ -13101,12 +13239,30 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
         }
 
-        if (!generate_expr(*idx.base)) return false;
-        emit_.push(x64::Reg::RAX);
-
-        if (!generate_expr(*idx.index)) return false;
-
-        emit_.pop(x64::Reg::R11);
+        Symbol* fast_base_sym = nullptr;
+        if (idx.base->is<ast::IdentExpr>() && !reg_is_bound(x64::Reg::R11)) {
+            const auto& base_name = idx.base->as<ast::IdentExpr>().name;
+            Symbol* cand = current_scope_->lookup_inline(base_name) ? nullptr : current_scope_->lookup(base_name);
+            if (cand && !stack_struct_locals_.contains(cand)) {
+                auto own_it = owned_locals_.find(cand);
+                if (own_it == owned_locals_.end() || own_it->second != OwnedLocalState::Released) {
+                    fast_base_sym = cand;
+                }
+            }
+        }
+        if (fast_base_sym) {
+            if (!generate_expr(*idx.index)) return false;
+            if (auto breg = lookup_bound_reg(fast_base_sym)) {
+                emit_.mov(x64::Reg::R11, *breg);
+            } else {
+                emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, fast_base_sym->stack_offset);
+            }
+        } else {
+            if (!generate_expr(*idx.base)) return false;
+            emit_.push(x64::Reg::RAX);
+            if (!generate_expr(*idx.index)) return false;
+            emit_.pop(x64::Reg::R11);
+        }
         // runtime bounds guard for a computed index into a known heap array: the
         // length lives at [base-16] in native-image output. an out-of-range index
         // reads 0 instead of faulting.
@@ -13136,7 +13292,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // element instead (base in R11, index in RAX after the pop)
         bool guarded = false;
         std::size_t guarded_done = 0;
-        if (is_typed_raw && elem_type) {
+        if (is_typed_raw && elem_type && !(fast_base_sym && non_null_locals_.contains(fast_base_sym))) {
             emit_.test(x64::Reg::R11, x64::Reg::R11);
             std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
             emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
@@ -13554,6 +13710,21 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
         }
 
+        if (!binary_type_is_float() && !need_lhs_to_float && !need_rhs_to_float &&
+            (bin.op == Op::Add || bin.op == Op::Mul ||
+             bin.op == Op::BitAnd || bin.op == Op::BitOr || bin.op == Op::BitXor) &&
+            bin.lhs->is<ast::IdentExpr>() && bin.rhs->is<ast::IndexExpr>()) {
+            const auto& lhs_name = bin.lhs->as<ast::IdentExpr>().name;
+            if (current_scope_ && !current_scope_->lookup_inline(lhs_name)) {
+                if (Symbol* lsym = current_scope_->lookup(lhs_name); lsym && !stack_struct_locals_.contains(lsym)) {
+                    if (auto lbound = lookup_bound_reg(lsym); lbound && *lbound != x64::Reg::RAX) {
+                        if (!generate_expr(*bin.rhs)) return false;
+                        return emit_binary_with_rhs_reg(bin.op, *lbound);
+                    }
+                }
+            }
+        }
+
         if (!need_lhs_to_float && !need_rhs_to_float && bin.rhs->is<ast::IdentExpr>()) {
             // fast path: rhs ident is bound to a register, use it directly
             // follows inline aliases for inlined fn params
@@ -13889,12 +14060,69 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (is_typed_raw && elem_type) {
                 if (!emit_coerce_rax_to_type(*elem_type, bin.rhs.get())) return false;
             }
-            // value is already in RAX; save it while we compute the element address
+            // value is already in RAX; avoid spilling RAX to stack when base is a
+            // local ident and index is a pure expression that fits in a scratch reg.
+            Symbol* fast_base_sym = nullptr;
+            if (idx.base->is<ast::IdentExpr>() && !reg_is_bound(x64::Reg::R11)) {
+                const auto& base_name = idx.base->as<ast::IdentExpr>().name;
+                Symbol* cand = current_scope_->lookup_inline(base_name) ? nullptr : current_scope_->lookup(base_name);
+                if (cand && !stack_struct_locals_.contains(cand)) {
+                    auto own_it = owned_locals_.find(cand);
+                    if (own_it == owned_locals_.end() || own_it->second != OwnedLocalState::Released) {
+                        fast_base_sym = cand;
+                    }
+                }
+            }
+            auto pure_idx_reg = (fast_base_sym && !fast_base_sym->is_heap_array &&
+                                 is_typed_raw && elem_type &&
+                                 can_generate_pure_expr(*idx.index))
+                                    ? pick_scratch_reg({x64::Reg::RAX, x64::Reg::R11})
+                                    : std::nullopt;
+            if (pure_idx_reg) {
+                if (!generate_pure_expr_into(*idx.index, *pure_idx_reg)) return false;
+                if (auto breg = lookup_bound_reg(fast_base_sym)) {
+                    emit_.mov(x64::Reg::R11, *breg);
+                } else {
+                    emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, fast_base_sym->stack_offset);
+                }
+                bool guarded = false;
+                std::size_t guarded_done = 0;
+                if (!non_null_locals_.contains(fast_base_sym)) {
+                    emit_.test(x64::Reg::R11, x64::Reg::R11);
+                    std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+                    guarded_done = emit_.jmp_rel32_placeholder();
+                    emit_.patch_jump(non_null);
+                    guarded = true;
+                }
+                emit_.lea_scaled(x64::Reg::R11, x64::Reg::R11, *pure_idx_reg, stride);
+                if (stride < 8) {
+                    bool save_rcx = reg_is_bound(x64::Reg::RCX);
+                    if (save_rcx) emit_.push(x64::Reg::RCX);
+                    emit_.mov(x64::Reg::RCX, x64::Reg::R11);
+                    if (!emit_store_typed_to_address_in_rcx(*elem_type)) return false;
+                    if (save_rcx) emit_.pop(x64::Reg::RCX);
+                } else {
+                    emit_.mov_store(x64::Reg::R11, 0, x64::Reg::RAX);
+                }
+                if (guarded) {
+                    emit_.patch_jump(guarded_done);
+                }
+                return true;
+            }
             emit_.push(x64::Reg::RAX);
-            if (!generate_expr(*idx.base)) return false;
-            emit_.push(x64::Reg::RAX);
-            if (!generate_expr(*idx.index)) return false;
-            emit_.pop(x64::Reg::R11);
+            if (fast_base_sym) {
+                if (!generate_expr(*idx.index)) return false;
+                if (auto breg = lookup_bound_reg(fast_base_sym)) {
+                    emit_.mov(x64::Reg::R11, *breg);
+                } else {
+                    emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, fast_base_sym->stack_offset);
+                }
+            } else {
+                if (!generate_expr(*idx.base)) return false;
+                emit_.push(x64::Reg::RAX);
+                if (!generate_expr(*idx.index)) return false;
+                emit_.pop(x64::Reg::R11);
+            }
             bool guarded = false;
             std::size_t guarded_done = 0;
             bool heap_guarded = false;
@@ -13919,7 +14147,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     heap_guarded = true;
                 }
             }
-            if (is_typed_raw && elem_type) {
+            if (is_typed_raw && elem_type && !(fast_base_sym && non_null_locals_.contains(fast_base_sym))) {
                 // null base must not fault: ignore the store entirely
                 emit_.test(x64::Reg::R11, x64::Reg::R11);
                 std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
@@ -14838,8 +15066,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 return true;
             },
             [&](const ast::IfStmt& s) {
-                std::size_t else_patch = 0;
-                if (!emit_condition_false_jump(*s.condition, else_patch)) return false;
+                std::vector<std::size_t> else_patches;
+                if (!emit_condition_false_jumps(*s.condition, else_patches)) return false;
 
                 push_scope();
                 if (!generate_inline_stmt_list(s.then_block, return_patches)) {
@@ -14850,7 +15078,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
                 if (s.has_else()) {
                     std::size_t done_patch = emit_.jmp_rel32_placeholder();
-                    emit_.patch_jump(else_patch);
+                    for (std::size_t p : else_patches) emit_.patch_jump(p);
 
                     push_scope();
                     if (!generate_inline_stmt_list(*s.else_block, return_patches)) {
@@ -14861,7 +15089,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
                     emit_.patch_jump(done_patch);
                 } else {
-                    emit_.patch_jump(else_patch);
+                    for (std::size_t p : else_patches) emit_.patch_jump(p);
                 }
                 return true;
             },
