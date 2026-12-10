@@ -4071,8 +4071,20 @@ private:
                     if (!checked_global_offset(name, gv.offset, global_offset)) return;
                     emit_.mov_store(x64::Reg::RAX, global_offset, x64::Reg::RCX);
                 } else if (gv.init) {
-                    // evaluate initializer -> RAX
-                    if (!generate_expr(*gv.init)) return;
+                    // evaluate initializer -> RAX (preserve element type for typed array literals)
+                    bool init_ok = false;
+                    if (gv.init->is<ast::ArrayExpr>()) {
+                        auto res_ty = canonicalize_type(gv.type);
+                        const Type& ft = res_ty ? *res_ty : gv.type;
+                        if (auto* arr_ty = std::get_if<ArrayType>(&ft.kind); arr_ty && arr_ty->element) {
+                            init_ok = generate_array_literal(gv.init->as<ast::ArrayExpr>(), arr_ty->element.get());
+                        } else {
+                            init_ok = generate_expr(*gv.init);
+                        }
+                    } else {
+                        init_ok = generate_expr(*gv.init);
+                    }
+                    if (!init_ok) return;
                     emit_.mov(x64::Reg::RCX, x64::Reg::RAX); // save value
                     
                     // reload base from the active globals slot
@@ -6432,7 +6444,12 @@ private:
                         }
                     }
                     if (auto base_t = infer_expr_type(*field.base)) {
-                        if (auto sn = get_struct_name(*base_t)) {
+                        auto resolved_bt = canonicalize_type(*base_t);
+                        const Type* eff_bt = resolved_bt ? &*resolved_bt : &*base_t;
+                        if (auto* ptr_bt = std::get_if<PointerType>(&eff_bt->kind); ptr_bt && ptr_bt->pointee) {
+                            eff_bt = ptr_bt->pointee.get();
+                        }
+                        if (auto sn = get_struct_name(*eff_bt)) {
                             std::string mangled = *sn + "_" + field.field;
                             if (auto it = functions_.find(mangled); it != functions_.end()) {
                                 return it->second.return_type.clone();
@@ -6646,10 +6663,20 @@ private:
             if (!source_type || !source_type->is_float()) {
                 if (source_type) {
                     if (auto* p = std::get_if<PrimitiveType>(&source_type->kind); p && *p == PrimitiveType::U64) {
-                        return emit_convert_rax_u64_to_f64_bits();
+                        if (!emit_convert_rax_u64_to_f64_bits()) return false;
+                    } else {
+                        if (!emit_convert_rax_i64_to_f64_bits()) return false;
                     }
+                } else {
+                    if (!emit_convert_rax_i64_to_f64_bits()) return false;
                 }
-                return emit_convert_rax_i64_to_f64_bits();
+            }
+            if (auto* p = std::get_if<PrimitiveType>(&target.kind); p && *p == PrimitiveType::F32) {
+                // round canonical f64 bits in rax to f32 precision and widen back to f64
+                emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6E); emit_.buffer().emit8(0xC0);
+                emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5A); emit_.buffer().emit8(0xC0);
+                emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5A); emit_.buffer().emit8(0xC0);
+                emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x7E); emit_.buffer().emit8(0xC0);
             }
             return true;
         }
@@ -8303,7 +8330,9 @@ private:
     }
 
     [[nodiscard]] bool generate_switch(const ast::SwitchStmt& switch_stmt) {
-        if (auto subject_type = infer_expr_type(*switch_stmt.subject); subject_type && subject_type->is_float()) {
+        auto subject_type_opt = infer_expr_type(*switch_stmt.subject);
+        bool subject_is_str = subject_type_opt && is_str_type(*subject_type_opt);
+        if (subject_type_opt && subject_type_opt->is_float()) {
             error("switch does not support float subjects yet");
             return false;
         }
@@ -8337,10 +8366,39 @@ private:
                 return false;
             }
 
-            x64::Reg cmp_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
-            emit_.mov_load(cmp_reg, x64::Reg::RBP, subj_sym.stack_offset);
-            emit_.cmp(cmp_reg, x64::Reg::RAX);
-            std::size_t next_case = emit_.jcc_rel32(x64::Emitter::CC_NE);
+            std::vector<std::size_t> next_case_patches;
+            if (subject_is_str) {
+                emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, subj_sym.stack_offset);
+                // same pointer -> match
+                emit_.cmp(x64::Reg::R11, x64::Reg::RAX);
+                std::size_t str_eq_same = emit_.jcc_rel32(x64::Emitter::CC_E);
+                // either null -> mismatch
+                emit_.test(x64::Reg::R11, x64::Reg::R11);
+                next_case_patches.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+                next_case_patches.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                // byte-by-byte null-terminated string compare
+                std::size_t cmp_loop = emit_.buffer().pos();
+                emit_.note_jump_target(cmp_loop);
+                // movzx ecx, byte [r11] (41 0F B6 0B)
+                emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0x0B);
+                // movzx edx, byte [rax] (0F B6 10)
+                emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0x10);
+                emit_.cmp(x64::Reg::RCX, x64::Reg::RDX);
+                next_case_patches.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+                emit_.test(x64::Reg::RCX, x64::Reg::RCX);
+                std::size_t str_eq_done = emit_.jcc_rel32(x64::Emitter::CC_E);
+                emit_.add_smart(x64::Reg::R11, 1);
+                emit_.add_smart(x64::Reg::RAX, 1);
+                emit_jmp_rel32_to(cmp_loop);
+                emit_.patch_jump(str_eq_same);
+                emit_.patch_jump(str_eq_done);
+            } else {
+                x64::Reg cmp_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                emit_.mov_load(cmp_reg, x64::Reg::RBP, subj_sym.stack_offset);
+                emit_.cmp(cmp_reg, x64::Reg::RAX);
+                next_case_patches.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+            }
 
             push_scope();
             if (!generate_stmt_list(branch.body)) {
@@ -8360,7 +8418,7 @@ private:
             pop_scope();
             done_patches.push_back(emit_.jmp_rel32_placeholder());
 
-            emit_.patch_jump(next_case);
+            for (auto p : next_case_patches) emit_.patch_jump(p);
         }
 
         if (switch_stmt.else_block) {
@@ -17990,6 +18048,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 }
                 // field or index lvalue: compute address in RAX, load, inc/dec, store back
                 std::optional<Type> target_type;
+                bool is_non_view_struct_field = false;
                 if (un.operand->is<ast::FieldExpr>()) {
                     const auto& field = un.operand->as<ast::FieldExpr>();
                     auto base_t = infer_expr_type(*field.base);
@@ -18009,6 +18068,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         error(std::format("struct '{}' has no field '{}'", *sn, field.field));
                         return false;
                     }
+                    is_non_view_struct_field = !struct_it->second.is_view;
                     std::int32_t foff = 0;
                     if (!checked_field_displacement(struct_it->first, field.field, *offset_opt, foff)) return false;
                     if (!generate_expr(*field.base)) return false;
@@ -18053,7 +18113,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 // RAX = address of target lvalue
                 Type op_type = target_type ? target_type->clone() : Type::make_primitive(PrimitiveType::I64);
                 emit_.push(x64::Reg::RAX); // [rsp] = addr
-                if (target_type) {
+                if (target_type && !is_non_view_struct_field) {
                     if (!emit_load_typed_from_address_in_rax(*target_type)) {
                         emit_.add_smart(x64::Reg::RSP, 8);
                         return false;
@@ -18077,7 +18137,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 if (save_rcx) emit_.push(x64::Reg::RCX);
                 std::int32_t addr_off = (is_pre ? 0 : 8) + (save_rcx ? 8 : 0);
                 emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, addr_off);
-                bool ok = target_type
+                bool ok = (target_type && !is_non_view_struct_field)
                     ? emit_store_typed_to_address_in_rcx(*target_type)
                     : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
                 if (save_rcx) emit_.pop(x64::Reg::RCX);
