@@ -2925,6 +2925,15 @@ private:
         while (true) {
             auto result = get_binary_op(current().kind);
             if (!result) break;
+            // a leading '*' on a new line followed by an assignment target (e.g. `*p = 42`)
+            // starts a new statement rather than continuing multiplication from the previous line.
+            if (current().kind == TokenKind::Star &&
+                current().loc.line > previous().loc.line &&
+                pos_ + 2 < tokens_.size()) {
+                if (auto next_op = get_binary_op(tokens_[pos_ + 2].kind); next_op && next_op->second == 0) {
+                    break;
+                }
+            }
             auto [op, prec] = *result;
             if (prec < min_prec) break;
             

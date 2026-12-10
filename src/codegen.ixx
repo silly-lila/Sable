@@ -2651,7 +2651,17 @@ private:
             }
 
             if (stmt.is<ast::ExprStmt>()) {
-                auto inferred = infer_expr_type(*stmt.as<ast::ExprStmt>().expr);
+                const auto& tail_expr = *stmt.as<ast::ExprStmt>().expr;
+                if (tail_expr.is<ast::BinaryExpr>()) {
+                    using Op = ast::BinaryExpr::Op;
+                    Op op = tail_expr.as<ast::BinaryExpr>().op;
+                    if (op == Op::Assign || op == Op::AddAssign || op == Op::SubAssign ||
+                        op == Op::MulAssign || op == Op::DivAssign || op == Op::ModAssign) {
+                        cleanup_scope();
+                        return Type::make_primitive(PrimitiveType::Void);
+                    }
+                }
+                auto inferred = infer_expr_type(tail_expr);
                 cleanup_scope();
                 return inferred;
             }
@@ -6299,6 +6309,8 @@ private:
             }
         } else if (field.base->is<ast::FieldExpr>()) {
             base_type = lookup_field_expr_type(field.base->as<ast::FieldExpr>());
+        } else {
+            base_type = infer_expr_type(*field.base);
         }
 
         if (!base_type) {
@@ -6332,6 +6344,9 @@ private:
                 }
                 if (auto it = globals_.find(e.name); it != globals_.end()) {
                     return it->second.type.clone();
+                }
+                if (auto resolved_fn = resolve_function_alias_name(e.name)) {
+                    return make_function_value_type(*resolved_fn);
                 }
                 return std::nullopt;
             },
@@ -14401,6 +14416,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return true;
         }
 
+        if (auto resolved_fn = resolve_function_alias_name(ident.name)) {
+            std::size_t fn_addr_fixup = emit_lea_rip_disp32(dst);
+            call_fixups_.push_back({fn_addr_fixup, *resolved_fn});
+            return true;
+        }
+
         error_undefined_name("variable", ident.name, collect_value_name_candidates());
         return false;
     }
@@ -14480,6 +14501,16 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         return false;
                     }
                     base_sym = sym;
+                    struct_name = *sn;
+                    if (!generate_bound_ident_into(ident, dst)) {
+                        return false;
+                    }
+                } else if (auto git = globals_.find(ident.name); git != globals_.end()) {
+                    auto sn = get_struct_name(git->second.type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", ident.name));
+                        return false;
+                    }
                     struct_name = *sn;
                     if (!generate_bound_ident_into(ident, dst)) {
                         return false;
@@ -14940,22 +14971,34 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             Symbol* sym = inlined ? nullptr : current_scope_->lookup(var_name);
             if (!sym) {
                 if (!inlined) {
-                    error_undefined_name("variable", var_name, collect_value_name_candidates());
-                    return false;
+                    auto git = globals_.find(var_name);
+                    if (git == globals_.end()) {
+                        error_undefined_name("variable", var_name, collect_value_name_candidates());
+                        return false;
+                    }
+                    auto sn = get_struct_name(git->second.type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                    if (!generate_ident(field.base->as<ast::IdentExpr>())) return false;
+                    base_in_rax = true;
+                } else {
+                    auto base_type = infer_expr_type(*inlined);
+                    if (!base_type) {
+                        error(std::format("cannot resolve type of inline field base '{}'", var_name));
+                        return false;
+                    }
+                    auto sn = get_struct_name(*base_type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                    if (!generate_expr(*inlined)) return false;
+                    base_in_rax = true;
                 }
-                auto base_type = infer_expr_type(*inlined);
-                if (!base_type) {
-                    error(std::format("cannot resolve type of inline field base '{}'", var_name));
-                    return false;
-                }
-                auto sn = get_struct_name(*base_type);
-                if (!sn) {
-                    error(std::format("variable '{}' is not a struct type", var_name));
-                    return false;
-                }
-                struct_name = *sn;
-                if (!generate_expr(*inlined)) return false;
-                base_in_rax = true;
             } else {
                 auto sn = get_struct_name(sym->type);
                 if (!sn) {
@@ -14966,8 +15009,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 base_sym = sym;
             }
         } else {
-            // chained field access: evaluate base expression to get pointer in RAX
-            // first figure out the struct type of the base
+            // chained or computed field access: evaluate base expression to get pointer in RAX
             if (field.base->is<ast::FieldExpr>()) {
                 auto base_type = resolve_field_type(field.base->as<ast::FieldExpr>());
                 if (!base_type) {
@@ -14976,10 +15018,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 }
                 struct_name = *base_type;
             } else {
-                error("unsupported base expression for field access");
-                return false;
+                auto base_type = infer_expr_type(*field.base);
+                auto sn = base_type ? get_struct_name(*base_type) : std::nullopt;
+                if (!sn) {
+                    error("unsupported base expression for field access");
+                    return false;
+                }
+                struct_name = *sn;
             }
-            // evaluate base expression -> RAX = pointer to intermediate struct
+            // evaluate base expression -> RAX = pointer to struct
             if (!generate_expr(*field.base)) return false;
             base_in_rax = true;
         }
@@ -15432,6 +15479,31 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
             if (auto* ptr = std::get_if<PointerType>(&final_base.kind)) {
                 elem_type = ptr->pointee->clone();
+                // pointer to contiguous structs (*Struct): arr[i] yields address arr + i * sizeof(Struct)
+                if (auto sn = get_struct_name(*elem_type)) {
+                    auto resolved_elem = canonicalize_type(*elem_type);
+                    const Type& felem = resolved_elem ? *resolved_elem : *elem_type;
+                    if (!std::holds_alternative<PointerType>(felem.kind)) {
+                        if (auto sit = structs_.find(*sn); sit != structs_.end() && sit->second.total_size > 0) {
+                            std::size_t elem_size = sit->second.total_size;
+                            if (!generate_expr(*idx.base)) return false;
+                            emit_.push(x64::Reg::RAX);
+                            if (!generate_expr(*idx.index)) return false;
+                            emit_.pop(x64::Reg::R11);
+                            emit_.test(x64::Reg::R11, x64::Reg::R11);
+                            std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+                            emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
+                            std::size_t done = emit_.jmp_rel32_placeholder();
+                            emit_.patch_jump(non_null);
+                            if (elem_size != 1) {
+                                emit_.imul_imm(x64::Reg::RAX, x64::Reg::RAX, static_cast<std::int32_t>(elem_size));
+                            }
+                            emit_.add(x64::Reg::RAX, x64::Reg::R11);
+                            emit_.patch_jump(done);
+                            return true;
+                        }
+                    }
+                }
                 stride = typed_element_stride(*elem_type);
                 is_typed_raw = true;
             } else if (auto* arr = std::get_if<ArrayType>(&final_base.kind)) {
@@ -16345,24 +16417,40 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             Symbol* base_sym = nullptr;
             
             if (field.base->is<ast::IdentExpr>()) {
-                // simple case: var.field = value
+                // simple case: var.field = value (local or global)
                 const std::string& var_name = field.base->as<ast::IdentExpr>().name;
                 Symbol* sym = current_scope_->lookup(var_name);
-                if (!sym) {
-                    error_undefined_name("variable", var_name, collect_value_name_candidates());
-                    return false;
+                if (sym) {
+                    if (!allows_interior_mutation(*sym)) {
+                        error(describe_field_mutation_target(var_name));
+                        return false;
+                    }
+                    auto sn = get_struct_name(sym->type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                    base_sym = sym;
+                } else {
+                    auto git = globals_.find(var_name);
+                    if (git == globals_.end()) {
+                        error_undefined_name("variable", var_name, collect_value_name_candidates());
+                        return false;
+                    }
+                    bool is_ptr_global = std::holds_alternative<PointerType>(git->second.type.kind);
+                    if (!git->second.is_mut && !is_ptr_global) {
+                        error(describe_field_mutation_target(var_name));
+                        return false;
+                    }
+                    auto sn = get_struct_name(git->second.type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                    if (!generate_ident(field.base->as<ast::IdentExpr>())) return false;
                 }
-                if (!allows_interior_mutation(*sym)) {
-                    error(describe_field_mutation_target(var_name));
-                    return false;
-                }
-                auto sn = get_struct_name(sym->type);
-                if (!sn) {
-                    error(std::format("variable '{}' is not a struct type", var_name));
-                    return false;
-                }
-                struct_name = *sn;
-                base_sym = sym;
             } else if (field.base->is<ast::FieldExpr>()) {
                 // chained case: a.b.c = value -> evaluate a.b to get pointer, then write at c offset
                 auto base_type = resolve_field_type(field.base->as<ast::FieldExpr>());
@@ -16371,17 +16459,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     return false;
                 }
                 struct_name = *base_type;
-                // evaluate the base chain but we need the POINTER not the loaded value
-                // so we use generate_field_addr instead of generate_expr
-                // actually we need to evaluate the chain up to the parent and get its address
-                // generate_expr on a FieldExpr loads the value, but we need the pointer
-                // so lets manually walk the chain to get the intermediate pointer
                 if (!generate_expr(*field.base)) return false;
-                // wait - generate_expr on a.b loads the VALUE at a.b, but a.b is a struct pointer
-                // so RAX = pointer to the inner struct, which is what we want
             } else {
-                error("unsupported assignment target: only identifiers and field accesses may be assigned");
-                return false;
+                // computed base: pts[i].x = v, arr[0].key = v, get_box().w = v
+                auto base_type = infer_expr_type(*field.base);
+                auto sn = base_type ? get_struct_name(*base_type) : std::nullopt;
+                if (!sn) {
+                    error("unsupported assignment target: only identifiers and field accesses may be assigned");
+                    return false;
+                }
+                struct_name = *sn;
+                if (!generate_expr(*field.base)) return false;
             }
             
             // look up field offset on the resolved struct
@@ -16514,17 +16602,29 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (idx.base->is<ast::IdentExpr>()) {
                 const std::string& var_name = idx.base->as<ast::IdentExpr>().name;
                 Symbol* sym = current_scope_->lookup(var_name);
-                if (!sym) {
-                    error_undefined_name("variable", var_name, collect_value_name_candidates());
-                    return false;
-                }
-                bool is_ptr_sym =
-                    std::holds_alternative<PointerType>(sym->type.kind) ||
-                    (std::holds_alternative<PrimitiveType>(sym->type.kind) &&
-                     std::get<PrimitiveType>(sym->type.kind) == PrimitiveType::Ptr);
-                if (!sym->is_mut && !is_ptr_sym) {
-                    error(describe_rebinding_target("variable", var_name));
-                    return false;
+                if (sym) {
+                    bool is_ptr_sym =
+                        std::holds_alternative<PointerType>(sym->type.kind) ||
+                        (std::holds_alternative<PrimitiveType>(sym->type.kind) &&
+                         std::get<PrimitiveType>(sym->type.kind) == PrimitiveType::Ptr);
+                    if (!sym->is_mut && !is_ptr_sym) {
+                        error(describe_rebinding_target("variable", var_name));
+                        return false;
+                    }
+                } else {
+                    auto git = globals_.find(var_name);
+                    if (git == globals_.end()) {
+                        error_undefined_name("variable", var_name, collect_value_name_candidates());
+                        return false;
+                    }
+                    bool is_ptr_global =
+                        std::holds_alternative<PointerType>(git->second.type.kind) ||
+                        (std::holds_alternative<PrimitiveType>(git->second.type.kind) &&
+                         std::get<PrimitiveType>(git->second.type.kind) == PrimitiveType::Ptr);
+                    if (!git->second.is_mut && !is_ptr_global) {
+                        error(describe_rebinding_target("global", var_name));
+                        return false;
+                    }
                 }
             }
             auto base_type = infer_expr_type(*idx.base);
@@ -16754,6 +16854,51 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 emit_.patch_jump(heap_oob_jump);
             }
             return true;
+        }
+
+        // handle pointer dereference assignment (*p = val)
+        if (bin.lhs->is<ast::UnaryExpr>() && bin.lhs->as<ast::UnaryExpr>().op == ast::UnaryExpr::Op::Deref) {
+            const auto& deref = bin.lhs->as<ast::UnaryExpr>();
+            std::optional<Type> pointee_type;
+            if (auto ptr_t = infer_expr_type(*deref.operand)) {
+                auto resolved = canonicalize_type(*ptr_t);
+                const Type& fptr = resolved ? *resolved : *ptr_t;
+                if (auto* pt = std::get_if<PointerType>(&fptr.kind)) {
+                    pointee_type = pt->pointee->clone();
+                }
+            }
+            if (pointee_type) {
+                if (!emit_coerce_rax_to_type(*pointee_type, bin.rhs.get())) return false;
+            }
+            emit_.push(x64::Reg::RAX);
+            if (!generate_expr(*deref.operand)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            // null pointer guard: skip store on null
+            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+            emit_.add_smart(x64::Reg::RSP, 8);
+            std::size_t done = emit_.jmp_rel32_placeholder();
+            emit_.patch_jump(non_null);
+            bool save_rcx = reg_is_bound(x64::Reg::RCX);
+            if (save_rcx) {
+                emit_.push(x64::Reg::RCX);
+                emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
+                emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8);
+            } else {
+                emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
+                emit_.pop(x64::Reg::RAX);
+            }
+            bool ok = pointee_type
+                ? emit_store_typed_to_address_in_rcx(*pointee_type)
+                : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
+            if (save_rcx) {
+                emit_.pop(x64::Reg::RCX);
+                emit_.add_smart(x64::Reg::RSP, 8);
+            }
+            emit_.patch_jump(done);
+            return ok;
         }
 
         // Left side must be an identifier
@@ -17043,6 +17188,121 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return true;
         }
         
+        // handle array/pointer index compound assignment (a[i] += v)
+        if (bin.lhs->is<ast::IndexExpr>()) {
+            const auto& idx = bin.lhs->as<ast::IndexExpr>();
+            if (idx.base->is<ast::IdentExpr>()) {
+                const std::string& var_name = idx.base->as<ast::IdentExpr>().name;
+                if (Symbol* sym = current_scope_->lookup(var_name)) {
+                    bool is_ptr_sym =
+                        std::holds_alternative<PointerType>(sym->type.kind) ||
+                        (std::holds_alternative<PrimitiveType>(sym->type.kind) &&
+                         std::get<PrimitiveType>(sym->type.kind) == PrimitiveType::Ptr);
+                    if (!sym->is_mut && !is_ptr_sym) {
+                        error(describe_rebinding_target("variable", var_name));
+                        return false;
+                    }
+                } else if (auto git = globals_.find(var_name); git != globals_.end()) {
+                    bool is_ptr_global =
+                        std::holds_alternative<PointerType>(git->second.type.kind) ||
+                        (std::holds_alternative<PrimitiveType>(git->second.type.kind) &&
+                         std::get<PrimitiveType>(git->second.type.kind) == PrimitiveType::Ptr);
+                    if (!git->second.is_mut && !is_ptr_global) {
+                        error(describe_rebinding_target("global", var_name));
+                        return false;
+                    }
+                } else {
+                    error_undefined_name("variable", var_name, collect_value_name_candidates());
+                    return false;
+                }
+            }
+            auto base_type = infer_expr_type(*idx.base);
+            std::optional<Type> elem_type;
+            std::uint8_t stride = 8;
+            if (base_type) {
+                auto resolved = canonicalize_type(*base_type);
+                const Type& fbase = resolved ? *resolved : *base_type;
+                if (is_str_type(fbase)) {
+                    error("cannot assign into immutable string index");
+                    return false;
+                }
+                if (auto* ptr = std::get_if<PointerType>(&fbase.kind)) {
+                    elem_type = ptr->pointee->clone();
+                    stride = typed_element_stride(*elem_type);
+                } else if (auto* arr = std::get_if<ArrayType>(&fbase.kind)) {
+                    elem_type = arr->element->clone();
+                    stride = typed_element_stride(*elem_type);
+                }
+            }
+            Type op_type = elem_type ? elem_type->clone() : Type::make_primitive(PrimitiveType::I64);
+            // compute element address: base + index * stride
+            if (!generate_expr(*idx.base)) return false;
+            emit_.push(x64::Reg::RAX);
+            if (!generate_expr(*idx.index)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            emit_.pop(x64::Reg::R11);
+            emit_.test(x64::Reg::R11, x64::Reg::R11);
+            std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+            std::size_t done = emit_.jmp_rel32_placeholder();
+            emit_.patch_jump(non_null);
+            emit_.lea_scaled(x64::Reg::RAX, x64::Reg::R11, x64::Reg::RAX, stride);
+            emit_.push(x64::Reg::RAX); // [rsp] = elem addr
+            // eval rhs
+            if (!generate_expr(*bin.rhs)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            if (op_type.is_float()) {
+                if (!emit_coerce_rax_to_type(op_type, bin.rhs.get())) {
+                    emit_.add_smart(x64::Reg::RSP, 8);
+                    return false;
+                }
+            }
+            emit_.push(x64::Reg::RAX); // [rsp] = rhs, [rsp+8] = elem addr
+            // load current element value
+            emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8);
+            if (elem_type) {
+                if (!emit_load_typed_from_address_in_rax(*elem_type)) {
+                    emit_.add_smart(x64::Reg::RSP, 16);
+                    return false;
+                }
+            } else {
+                emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, 0);
+            }
+            auto rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX});
+            if (!rhs_reg) {
+                emit_.add_smart(x64::Reg::RSP, 16);
+                error("no scratch register available for index compound assignment");
+                return false;
+            }
+            emit_.pop(*rhs_reg); // rhs
+            if (!emit_compound_op_rax(bin.op, *rhs_reg, op_type)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            if (!op_type.is_float()) {
+                emit_truncate_or_extend_rax(op_type);
+            }
+            bool save_rcx = reg_is_bound(x64::Reg::RCX);
+            if (save_rcx) {
+                emit_.push(x64::Reg::RCX);
+                emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 8);
+            } else {
+                emit_.pop(x64::Reg::RCX);
+            }
+            bool ok = elem_type
+                ? emit_store_typed_to_address_in_rcx(*elem_type)
+                : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
+            if (save_rcx) {
+                emit_.pop(x64::Reg::RCX);
+                emit_.add_smart(x64::Reg::RSP, 8);
+            }
+            emit_.patch_jump(done);
+            return ok;
+        }
+
         // left side must be an identifier
         if (!bin.lhs->is<ast::IdentExpr>()) {
             error("unsupported assignment target: left side of compound assignment must be an identifier or field access");
@@ -17255,6 +17515,39 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         }
                         std::size_t fn_addr_fixup = emit_lea_rip_disp32(x64::Reg::RAX);
                         call_fixups_.push_back({fn_addr_fixup, resolved_name});
+                    }
+                } else if (un.operand->is<ast::IndexExpr>()) {
+                    const auto& idx = un.operand->as<ast::IndexExpr>();
+                    std::size_t elem_size = 8;
+                    if (auto base_t = infer_expr_type(*idx.base)) {
+                        auto resolved = canonicalize_type(*base_t);
+                        const Type& fbase = resolved ? *resolved : *base_t;
+                        if (auto* ptr = std::get_if<PointerType>(&fbase.kind)) {
+                            if (auto sn = get_struct_name(*ptr->pointee)) {
+                                if (auto sit = structs_.find(*sn); sit != structs_.end() && sit->second.total_size > 0) {
+                                    elem_size = sit->second.total_size;
+                                }
+                            } else {
+                                elem_size = typed_element_stride(*ptr->pointee);
+                            }
+                        } else if (auto* arr = std::get_if<ArrayType>(&fbase.kind)) {
+                            elem_size = typed_element_stride(*arr->element);
+                        } else if (is_str_type(fbase)) {
+                            elem_size = 1;
+                        }
+                    }
+                    if (!generate_expr(*idx.base)) return false;
+                    emit_.push(x64::Reg::RAX);
+                    if (!generate_expr(*idx.index)) {
+                        emit_.add_smart(x64::Reg::RSP, 8);
+                        return false;
+                    }
+                    emit_.pop(x64::Reg::R11);
+                    if (elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8) {
+                        emit_.lea_scaled(x64::Reg::RAX, x64::Reg::R11, x64::Reg::RAX, static_cast<std::uint8_t>(elem_size));
+                    } else {
+                        emit_.imul_imm(x64::Reg::RAX, x64::Reg::RAX, static_cast<std::int32_t>(elem_size));
+                        emit_.add(x64::Reg::RAX, x64::Reg::R11);
                     }
                 } else {
                     error("cannot take address of this expression");
@@ -18315,9 +18608,21 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     }
 
     [[nodiscard]] bool generate_call(const ast::CallExpr& call) {
-        if (auto callee_type = infer_expr_type(*call.callee)) {
-            if (auto* fn = std::get_if<FunctionType>(&callee_type->kind)) {
-                return generate_indirect_call(call, *fn);
+        bool is_direct_named_fn = false;
+        if (call.callee->is<ast::IdentExpr>()) {
+            const auto& cname = call.callee->as<ast::IdentExpr>().name;
+            bool is_value_binding =
+                (current_scope_ && (current_scope_->lookup(cname) || current_scope_->lookup_inline(cname))) ||
+                globals_.contains(cname);
+            if (!is_value_binding && resolve_function_alias_name(cname)) {
+                is_direct_named_fn = true;
+            }
+        }
+        if (!is_direct_named_fn) {
+            if (auto callee_type = infer_expr_type(*call.callee)) {
+                if (auto* fn = std::get_if<FunctionType>(&callee_type->kind)) {
+                    return generate_indirect_call(call, *fn);
+                }
             }
         }
 
