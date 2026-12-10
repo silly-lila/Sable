@@ -1040,6 +1040,7 @@ private:
     int while_loop_depth_ = 0;
     Scope* function_root_scope_ = nullptr;
     std::vector<Scope*> loop_defer_roots_;
+    std::vector<Scope*> switch_defer_roots_;
     std::size_t in_defer_depth_ = 0;
 
     // type-context stack for binary ops. lhs type drives signed/unsigned/float dispatch.
@@ -5364,6 +5365,8 @@ private:
         Scope* prev_fn_root = function_root_scope_;
         auto prev_loop_defer_roots = std::move(loop_defer_roots_);
         loop_defer_roots_.clear();
+        auto prev_switch_defer_roots = std::move(switch_defer_roots_);
+        switch_defer_roots_.clear();
         push_scope();
         function_root_scope_ = current_scope_;
 
@@ -5498,6 +5501,7 @@ private:
             pop_scope();
             function_root_scope_ = prev_fn_root;
             loop_defer_roots_ = std::move(prev_loop_defer_roots);
+            switch_defer_roots_ = std::move(prev_switch_defer_roots);
             return false;
         }
 
@@ -5506,6 +5510,7 @@ private:
                 pop_scope();
                 function_root_scope_ = prev_fn_root;
                 loop_defer_roots_ = std::move(prev_loop_defer_roots);
+            switch_defer_roots_ = std::move(prev_switch_defer_roots);
                 return false;
             }
         }
@@ -5515,6 +5520,7 @@ private:
             pop_scope();
             function_root_scope_ = prev_fn_root;
             loop_defer_roots_ = std::move(prev_loop_defer_roots);
+            switch_defer_roots_ = std::move(prev_switch_defer_roots);
             current_function_saved_regs_.clear();
             return false;
         }
@@ -5547,6 +5553,7 @@ private:
         pop_scope();
         function_root_scope_ = prev_fn_root;
         loop_defer_roots_ = std::move(prev_loop_defer_roots);
+            switch_defer_roots_ = std::move(prev_switch_defer_roots);
         return true;
     }
 
@@ -6946,8 +6953,18 @@ private:
             }
             return true;
         }
+        auto emit_let_init_expr = [&]() -> bool {
+            if (let.init->is<ast::ArrayExpr>()) {
+                auto res_ty = canonicalize_type(sym.type);
+                const Type& ft = res_ty ? *res_ty : sym.type;
+                if (auto* arr_ty = std::get_if<ArrayType>(&ft.kind); arr_ty && arr_ty->element) {
+                    return generate_array_literal(let.init->as<ast::ArrayExpr>(), arr_ty->element.get());
+                }
+            }
+            return generate_expr(*let.init);
+        };
         if (auto bound = lookup_bound_reg(&sym)) {
-            if (!generate_expr(*let.init)) {
+            if (!emit_let_init_expr()) {
                 return false;
             }
             if (!emit_coerce_rax_to_type(sym.type, let.init.get())) {
@@ -6962,7 +6979,7 @@ private:
             }
             return true;
         }
-        if (!generate_expr(*let.init)) {
+        if (!emit_let_init_expr()) {
             return false;
         }
         if (!emit_coerce_rax_to_type(sym.type, let.init.get())) {
@@ -8299,15 +8316,23 @@ private:
         auto& subj_sym = current_scope_->define("__switch_subj", Type::make_primitive(PrimitiveType::I64), true);
         emit_.mov_store(x64::Reg::RBP, subj_sym.stack_offset, x64::Reg::RAX);
 
+        break_patches_.push_back({});
+        switch_defer_roots_.push_back(current_scope_);
+        auto pop_switch_break = [&]() {
+            if (!break_patches_.empty()) break_patches_.pop_back();
+            if (!switch_defer_roots_.empty()) switch_defer_roots_.pop_back();
+        };
         std::vector<std::size_t> done_patches;
         for (const auto& branch : switch_stmt.cases) {
             if (auto case_type = infer_expr_type(*branch.value); case_type && case_type->is_float()) {
+                pop_switch_break();
                 pop_scope();
                 error("switch does not support float case values yet");
                 return false;
             }
 
             if (!generate_expr(*branch.value)) {
+                pop_switch_break();
                 pop_scope();
                 return false;
             }
@@ -8320,12 +8345,14 @@ private:
             push_scope();
             if (!generate_stmt_list(branch.body)) {
                 pop_scope();
+                pop_switch_break();
                 pop_scope();
                 return false;
             }
             if (!suite_guarantees_return(branch.body)) {
                 if (!emit_defers_for_scope(current_scope_)) {
                     pop_scope();
+                    pop_switch_break();
                     pop_scope();
                     return false;
                 }
@@ -8340,12 +8367,14 @@ private:
             push_scope();
             if (!generate_stmt_list(*switch_stmt.else_block)) {
                 pop_scope();
+                pop_switch_break();
                 pop_scope();
                 return false;
             }
             if (!suite_guarantees_return(*switch_stmt.else_block)) {
                 if (!emit_defers_for_scope(current_scope_)) {
                     pop_scope();
+                    pop_switch_break();
                     pop_scope();
                     return false;
                 }
@@ -8356,6 +8385,10 @@ private:
         for (auto patch : done_patches) {
             emit_.patch_jump(patch);
         }
+        for (auto patch : break_patches_.back()) {
+            emit_.patch_jump(patch);
+        }
+        pop_switch_break();
         pop_scope();
         return true;
     }
@@ -13208,8 +13241,20 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             error("break outside of loop");
             return false;
         }
-        if (!loop_defer_roots_.empty()) {
-            if (!emit_defers_down_to(loop_defer_roots_.back())) {
+        auto scope_depth = [](Scope* s) -> std::size_t {
+            std::size_t d = 0;
+            while (s) { ++d; s = s->parent; }
+            return d;
+        };
+        Scope* break_defer_root = nullptr;
+        if (!loop_defer_roots_.empty()) break_defer_root = loop_defer_roots_.back();
+        if (!switch_defer_roots_.empty()) {
+            if (!break_defer_root || scope_depth(switch_defer_roots_.back()) > scope_depth(break_defer_root)) {
+                break_defer_root = switch_defer_roots_.back();
+            }
+        }
+        if (break_defer_root) {
+            if (!emit_defers_down_to(break_defer_root)) {
                 return false;
             }
         }
@@ -13432,8 +13477,24 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
             // type-context guard for the comparison so unsigned-aware cc is selected
             BinaryOpTypeGuard cond_guard(this, pick_binary_operand_type(*bin->lhs, *bin->rhs));
-            // float comparisons can't use the integer cmp fast paths
-            if (binary_type_is_float()) {
+            // float and value-struct comparisons can't use the integer cmp fast paths
+            bool is_struct_eq_cmp = false;
+            if (bin->op == ast::BinaryExpr::Op::Eq || bin->op == ast::BinaryExpr::Op::Ne) {
+                auto lt = infer_expr_type(*bin->lhs);
+                auto rt = infer_expr_type(*bin->rhs);
+                if (lt && rt &&
+                    !std::holds_alternative<PointerType>(lt->kind) &&
+                    !std::holds_alternative<PointerType>(rt->kind)) {
+                    auto lsn = get_struct_name(*lt);
+                    auto rsn = get_struct_name(*rt);
+                    if (lsn && rsn && *lsn == *rsn) {
+                        if (auto sit = structs_.find(*lsn); sit != structs_.end() && !sit->second.is_view && sit->second.total_size > 0) {
+                            is_struct_eq_cmp = true;
+                        }
+                    }
+                }
+            }
+            if (binary_type_is_float() || is_struct_eq_cmp) {
                 if (!generate_expr(condition)) return false;
                 emit_.test(x64::Reg::RAX, x64::Reg::RAX);
                 jump_patch = emit_.jcc_rel32(pick_cc(x64::Emitter::CC_E));
@@ -15230,24 +15291,54 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return true;
     }
 
-    [[nodiscard]] bool generate_array_literal(const ast::ArrayExpr& arr) {
+    [[nodiscard]] bool generate_array_literal(const ast::ArrayExpr& arr, const Type* expected_elem_type = nullptr) {
         if (!emit_array_new_count(arr.elements.size())) {
             return false;
         }
 
         emit_.push(x64::Reg::RAX); // keep array pointer on stack
 
+        std::optional<Type> resolved_elem;
+        const Type* elem_ty = nullptr;
+        if (expected_elem_type) {
+            resolved_elem = canonicalize_type(*expected_elem_type);
+            elem_ty = resolved_elem ? &*resolved_elem : expected_elem_type;
+        }
+
         for (std::size_t i = 0; i < arr.elements.size(); ++i) {
-            if (!generate_expr(*arr.elements[i])) {
+            bool elem_ok = false;
+            if (elem_ty && arr.elements[i]->is<ast::ArrayExpr>()) {
+                if (auto* inner_arr = std::get_if<ArrayType>(&elem_ty->kind); inner_arr && inner_arr->element) {
+                    elem_ok = generate_array_literal(arr.elements[i]->as<ast::ArrayExpr>(), inner_arr->element.get());
+                } else {
+                    elem_ok = generate_expr(*arr.elements[i]);
+                }
+            } else {
+                elem_ok = generate_expr(*arr.elements[i]);
+            }
+            if (!elem_ok) {
                 emit_.pop(x64::Reg::RAX);
                 return false;
             }
 
-            emit_.mov(x64::Reg::R8, x64::Reg::RAX);
-            emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 0);
-            if (!emit_array_store_imm(x64::Reg::RCX, i, x64::Reg::R8)) {
-                emit_.pop(x64::Reg::RAX);
-                return false;
+            if (elem_ty && is_native_image_output()) {
+                std::uint8_t stride = typed_element_stride(*elem_ty);
+                emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 0);
+                std::int64_t byte_off = static_cast<std::int64_t>(i) * static_cast<std::int64_t>(stride);
+                if (byte_off != 0) {
+                    emit_.add_smart(x64::Reg::RCX, byte_off);
+                }
+                if (!emit_store_typed_to_address_in_rcx(*elem_ty)) {
+                    emit_.pop(x64::Reg::RAX);
+                    return false;
+                }
+            } else {
+                emit_.mov(x64::Reg::R8, x64::Reg::RAX);
+                emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 0);
+                if (!emit_array_store_imm(x64::Reg::RCX, i, x64::Reg::R8)) {
+                    emit_.pop(x64::Reg::RAX);
+                    return false;
+                }
             }
         }
 
@@ -15905,6 +15996,53 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // (str + str, str < 0, int + str) instead of being diagnosed.
         if (!validate_binary_operands(bin)) {
             return false;
+        }
+
+        // value equality for non-pointer structs (== and !=)
+        if (bin.op == Op::Eq || bin.op == Op::Ne) {
+            auto lt = infer_expr_type(*bin.lhs);
+            auto rt = infer_expr_type(*bin.rhs);
+            if (lt && rt &&
+                !std::holds_alternative<PointerType>(lt->kind) &&
+                !std::holds_alternative<PointerType>(rt->kind)) {
+                auto lsn = get_struct_name(*lt);
+                auto rsn = get_struct_name(*rt);
+                if (lsn && rsn && *lsn == *rsn) {
+                    if (auto sit = structs_.find(*lsn); sit != structs_.end() && !sit->second.is_view && sit->second.total_size > 0) {
+                        if (!generate_expr(*bin.lhs)) return false;
+                        emit_.push(x64::Reg::RAX);
+                        if (!generate_expr(*bin.rhs)) {
+                            emit_.pop(x64::Reg::R11);
+                            return false;
+                        }
+                        emit_.pop(x64::Reg::R11); // r11 = lhs ptr, rax = rhs ptr
+                        emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
+                        // same pointer -> equal
+                        emit_.cmp(x64::Reg::R11, x64::Reg::RCX);
+                        std::size_t same_ptr = emit_.jcc_rel32(x64::Emitter::CC_E);
+                        // either null -> not equal
+                        std::vector<std::size_t> ne_jumps;
+                        emit_.test(x64::Reg::R11, x64::Reg::R11);
+                        ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                        emit_.test(x64::Reg::RCX, x64::Reg::RCX);
+                        ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                        for (std::size_t off = 0; off < sit->second.total_size; off += 8) {
+                            auto disp = static_cast<std::int32_t>(off);
+                            emit_.mov_load(x64::Reg::RAX, x64::Reg::R11, disp);
+                            emit_.mov_load(x64::Reg::RDX, x64::Reg::RCX, disp);
+                            emit_.cmp(x64::Reg::RAX, x64::Reg::RDX);
+                            ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+                        }
+                        emit_.patch_jump(same_ptr);
+                        emit_.mov_imm32(x64::Reg::RAX, bin.op == Op::Eq ? 1 : 0);
+                        std::size_t done_jmp = emit_.jmp_rel32_placeholder();
+                        for (auto p : ne_jumps) emit_.patch_jump(p);
+                        emit_.mov_imm32(x64::Reg::RAX, bin.op == Op::Eq ? 0 : 1);
+                        emit_.patch_jump(done_jmp);
+                        return true;
+                    }
+                }
+            }
         }
 
         // try constant folding - if both operands are literals, compute at compile time

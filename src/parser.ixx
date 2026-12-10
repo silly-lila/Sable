@@ -131,6 +131,7 @@ public:
 private:
     std::vector<Token> tokens_;
     std::size_t pos_;
+    std::unordered_map<std::string, std::int64_t> int_constants_;
     bool allow_struct_literals_ = true;
 
     struct StructLitGuard {
@@ -2465,6 +2466,35 @@ private:
         return decl;
     }
 
+    std::optional<std::int64_t> eval_const_i64(const ast::Expr& e) const {
+        if (auto* lit = std::get_if<ast::LiteralExpr>(&e.kind)) {
+            if (auto* iv = std::get_if<std::int64_t>(&lit->value)) return *iv;
+        } else if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) {
+            if (auto it = int_constants_.find(id->name); it != int_constants_.end()) return it->second;
+        } else if (auto* un = std::get_if<ast::UnaryExpr>(&e.kind)) {
+            auto v = eval_const_i64(*un->operand);
+            if (!v) return std::nullopt;
+            if (un->op == ast::UnaryExpr::Op::Neg) return -*v;
+            if (un->op == ast::UnaryExpr::Op::BitNot) return ~*v;
+        } else if (auto* bin = std::get_if<ast::BinaryExpr>(&e.kind)) {
+            auto l = eval_const_i64(*bin->lhs);
+            auto r = eval_const_i64(*bin->rhs);
+            if (!l || !r) return std::nullopt;
+            using Op = ast::BinaryExpr::Op;
+            switch (bin->op) {
+                case Op::Add: return *l + *r;
+                case Op::Sub: return *l - *r;
+                case Op::Mul: return *l * *r;
+                case Op::Div: return (*r != 0) ? std::optional<std::int64_t>(*l / *r) : std::nullopt;
+                case Op::Mod: return (*r != 0) ? std::optional<std::int64_t>(*l % *r) : std::nullopt;
+                case Op::Shl: return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(*l << *r) : std::nullopt;
+                case Op::Shr: return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(*l >> *r) : std::nullopt;
+                default: break;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::optional<ast::DeclPtr> parse_const_decl() {
         Token name_tok = consume_name("expected constant name");
         consume(TokenKind::Colon, "expected ':'");
@@ -2474,6 +2504,9 @@ private:
 
         if (!type || !value) return std::nullopt;
 
+        if (auto cval = eval_const_i64(**value)) {
+            int_constants_[std::string(name_tok.text)] = *cval;
+        }
         auto decl = std::make_unique<ast::Decl>();
         decl->kind = ast::ConstDecl{
             .name = std::string(name_tok.text),
@@ -2825,9 +2858,19 @@ private:
 
             std::optional<std::size_t> size;
             if (match(TokenKind::Semicolon)) {
-                Token n = consume(TokenKind::IntLit, "expected array size");
-                if (auto* v = std::get_if<std::int64_t>(&n.value)) {
-                    size = static_cast<std::size_t>(*v);
+                if (check(TokenKind::Ident)) {
+                    auto it = int_constants_.find(std::string(current().text));
+                    if (it != int_constants_.end() && it->second >= 0) {
+                        advance();
+                        size = static_cast<std::size_t>(it->second);
+                    } else {
+                        error("expected array size");
+                    }
+                } else {
+                    Token n = consume(TokenKind::IntLit, "expected array size");
+                    if (auto* v = std::get_if<std::int64_t>(&n.value)) {
+                        size = static_cast<std::size_t>(*v);
+                    }
                 }
             }
             consume(TokenKind::RBracket, "expected ']'");
@@ -3034,6 +3077,9 @@ private:
             auto expr = std::make_unique<ast::Expr>();
             expr->kind = ast::UnaryExpr{.op = Op::PreDec, .operand = std::move(*operand)};
             return expr;
+        }
+        if (match(TokenKind::Plus)) {
+            return parse_unary();
         }
         if (match(TokenKind::Minus)) {
             auto operand = parse_unary();

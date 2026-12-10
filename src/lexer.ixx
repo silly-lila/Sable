@@ -276,26 +276,32 @@ private:
             }
         }
 
+        auto scan_digits = [&](auto pred) {
+            while (pred(peek()) || (peek() == '_' && pred(peek(1)))) {
+                advance();
+            }
+        };
+
         if (is_hex) {
-            while (is_xdigit_char(peek())) advance();
+            scan_digits([](char c) { return is_xdigit_char(c); });
         } else if (is_bin) {
-            while (peek() == '0' || peek() == '1') advance();
+            scan_digits([](char c) { return c == '0' || c == '1'; });
         } else if (is_oct) {
-            while (peek() >= '0' && peek() <= '7') advance();
+            scan_digits([](char c) { return c >= '0' && c <= '7'; });
         } else {
-            while (is_digit_char(peek())) advance();
+            scan_digits([](char c) { return is_digit_char(c); });
             
             if (peek() == '.' && is_digit_char(peek(1))) {
                 is_float = true;
                 advance();
-                while (is_digit_char(peek())) advance();
+                scan_digits([](char c) { return is_digit_char(c); });
             }
 
             if (peek() == 'e' || peek() == 'E') {
                 is_float = true;
                 advance();
                 if (peek() == '+' || peek() == '-') advance();
-                while (is_digit_char(peek())) advance();
+                scan_digits([](char c) { return is_digit_char(c); });
             }
 
             if (is_float && (peek() == 'f' || peek() == 'F')) {
@@ -305,6 +311,15 @@ private:
         }
 
         std::string_view text = source_.substr(start_pos, pos_ - start_pos);
+        std::string cleaned_buf;
+        std::string_view parse_src = text;
+        if (text.find('_') != std::string_view::npos) {
+            cleaned_buf.reserve(text.size());
+            for (char ch : text) {
+                if (ch != '_') cleaned_buf.push_back(ch);
+            }
+            parse_src = cleaned_buf;
+        }
         Token tok = make_token(is_float ? TokenKind::FloatLit : TokenKind::IntLit, text, start);
         auto consumed_all = [&](const char* begin, const char* end, const auto& parsed) {
             return parsed.ec == std::errc{} && parsed.ptr == end;
@@ -313,7 +328,7 @@ private:
         // parse numeric value with from_chars (no locale, no alloc)
         if (is_float) {
             double dval = 0.0;
-            std::string_view parse_text = text;
+            std::string_view parse_text = parse_src;
             if (is_f32_suffix && !parse_text.empty()) {
                 parse_text = parse_text.substr(0, parse_text.size() - 1);
             }
@@ -334,7 +349,7 @@ private:
             }
         } else if (is_hex) {
             // skip the 0x prefix for from_chars
-            std::string_view digits = text.substr(2);
+            std::string_view digits = parse_src.substr(2);
             std::uint64_t uval = 0;
             auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), uval, 16);
             if (!digits.empty() && consumed_all(digits.data(), digits.data() + digits.size(), parsed)) {
@@ -345,7 +360,7 @@ private:
             }
         } else if (is_bin) {
             // skip the 0b prefix for from_chars
-            std::string_view digits = text.substr(2);
+            std::string_view digits = parse_src.substr(2);
             std::uint64_t uval = 0;
             auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), uval, 2);
             if (!digits.empty() && consumed_all(digits.data(), digits.data() + digits.size(), parsed)) {
@@ -355,7 +370,7 @@ private:
                 tok.text = "invalid binary literal";
             }
         } else if (is_oct) {
-            std::string_view digits = text.substr(2);
+            std::string_view digits = parse_src.substr(2);
             std::uint64_t uval = 0;
             auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), uval, 8);
             if (!digits.empty() && consumed_all(digits.data(), digits.data() + digits.size(), parsed)) {
@@ -366,8 +381,8 @@ private:
             }
         } else {
             std::uint64_t uval = 0;
-            auto parsed = std::from_chars(text.data(), text.data() + text.size(), uval);
-            if (consumed_all(text.data(), text.data() + text.size(), parsed)) {
+            auto parsed = std::from_chars(parse_src.data(), parse_src.data() + parse_src.size(), uval);
+            if (consumed_all(parse_src.data(), parse_src.data() + parse_src.size(), parsed)) {
                 tok.value = static_cast<std::int64_t>(uval);
             } else {
                 tok.kind = TokenKind::Error;
