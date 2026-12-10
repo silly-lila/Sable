@@ -755,6 +755,8 @@ private:
     std::vector<std::unordered_set<std::string>> bound_stack_elision_names_;
     std::vector<x64::Reg> current_function_saved_regs_;
     std::unordered_set<const Symbol*> non_null_locals_;
+    std::unordered_map<const Symbol*, std::int32_t> stack_array_locals_;
+    const ast::FnDecl* current_fn_decl_ = nullptr;
     std::unordered_set<std::string> dead_after_pfor_buffers_;
     std::unordered_map<std::string, std::pair<std::string, Symbol*>> fused_index_value_syms_;
     Type current_function_return_type_;
@@ -2461,6 +2463,7 @@ private:
                     return true;
                 case PrimitiveType::I64:
                 case PrimitiveType::U64:
+                case PrimitiveType::F64:
                 case PrimitiveType::Ptr:
                 case PrimitiveType::Str:
                     emit_.buffer().emit8(rex64);
@@ -5479,6 +5482,8 @@ private:
         pending_named_register_bindings_.clear();
         current_function_saved_regs_.clear();
         non_null_locals_.clear();
+        stack_array_locals_.clear();
+        current_fn_decl_ = &fn;
         bool pushed_function_bound_elision = false;
         if (use_leaf_plan) {
             pending_named_register_bindings_ = leaf_plan.local_regs;
@@ -6693,33 +6698,44 @@ private:
         }
     }
 
+    void emit_movq_xmm_from_gp(std::uint8_t xmm_idx, x64::Reg reg) {
+        auto r = static_cast<std::uint8_t>(reg);
+        std::uint8_t rex = static_cast<std::uint8_t>(0x48 | (((xmm_idx >> 3) & 1) << 2) | ((r >> 3) & 1));
+        emit_.buffer().emit8(0x66);
+        emit_.buffer().emit8(rex);
+        emit_.buffer().emit8(0x0F);
+        emit_.buffer().emit8(0x6E);
+        emit_.buffer().emit8(static_cast<std::uint8_t>(0xC0 | ((xmm_idx & 7) << 3) | (r & 7)));
+    }
+
+    void emit_movq_gp_from_xmm(x64::Reg reg, std::uint8_t xmm_idx) {
+        auto r = static_cast<std::uint8_t>(reg);
+        std::uint8_t rex = static_cast<std::uint8_t>(0x48 | (((xmm_idx >> 3) & 1) << 2) | ((r >> 3) & 1));
+        emit_.buffer().emit8(0x66);
+        emit_.buffer().emit8(rex);
+        emit_.buffer().emit8(0x0F);
+        emit_.buffer().emit8(0x7E);
+        emit_.buffer().emit8(static_cast<std::uint8_t>(0xC0 | ((xmm_idx & 7) << 3) | (r & 7)));
+    }
+
     [[nodiscard]] bool emit_convert_rax_f64_bits_to_i64() {
-        emit_.sub_imm(x64::Reg::RSP, 8);
-        emit_.mov_store(x64::Reg::RSP, 0, x64::Reg::RAX);
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd xmm0, [rsp]
+        emit_movq_xmm_from_gp(0, x64::Reg::RAX);
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xC0); // cvttsd2si rax, xmm0
-        emit_.add_smart(x64::Reg::RSP, 8);
         return true;
     }
 
     [[nodiscard]] bool emit_convert_rax_i64_to_f64_bits() {
-        emit_.sub_imm(x64::Reg::RSP, 8);
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC0); // cvtsi2sd xmm0, rax
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x11); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd [rsp], xmm0
-        emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 0);
-        emit_.add_smart(x64::Reg::RSP, 8);
+        emit_movq_gp_from_xmm(x64::Reg::RAX, 0);
         return true;
     }
 
     [[nodiscard]] bool emit_convert_rax_u64_to_f64_bits() {
-        emit_.sub_imm(x64::Reg::RSP, 8);
         emit_.test(x64::Reg::RAX, x64::Reg::RAX);
         std::size_t is_high = emit_.jcc_rel32(x64::Emitter::CC_S);
-        // rax < 2^63: signed conversion is exact
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC0); // cvtsi2sd xmm0, rax
         std::size_t done = emit_.jmp_rel32_placeholder();
         emit_.patch_jump(is_high);
-        // rax >= 2^63: r11 = (rax >> 1) | (rax & 1), double(r11) * 2.0
         emit_.mov(x64::Reg::R11, x64::Reg::RAX);
         emit_.shr_imm(x64::Reg::R11, 1);
         emit_.and_imm(x64::Reg::RAX, 1);
@@ -6727,19 +6743,14 @@ private:
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC3); // cvtsi2sd xmm0, r11
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x58); emit_.buffer().emit8(0xC0); // addsd xmm0, xmm0
         emit_.patch_jump(done);
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x11); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd [rsp], xmm0
-        emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 0);
-        emit_.add_smart(x64::Reg::RSP, 8);
+        emit_movq_gp_from_xmm(x64::Reg::RAX, 0);
         return true;
     }
 
     [[nodiscard]] bool emit_convert_rax_f64_bits_to_u64() {
-        emit_.sub_imm(x64::Reg::RSP, 16);
-        emit_.mov_store(x64::Reg::RSP, 0, x64::Reg::RAX);
+        emit_movq_xmm_from_gp(0, x64::Reg::RAX);
         emit_.mov_imm64(x64::Reg::R11, 0x43E0000000000000ULL); // 2^63 as f64
-        emit_.mov_store(x64::Reg::RSP, 8, x64::Reg::R11);
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24); // movsd xmm0, [rsp]
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x08); // movsd xmm1, [rsp+8]
+        emit_movq_xmm_from_gp(1, x64::Reg::R11);
         emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2E); emit_.buffer().emit8(0xC1); // ucomisd xmm0, xmm1
         std::size_t ge_2p63 = emit_.jcc_rel32(x64::Emitter::CC_AE);
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xC0); // cvttsd2si rax, xmm0
@@ -6750,7 +6761,6 @@ private:
         emit_.mov_imm64(x64::Reg::R11, 0x8000000000000000ULL);
         emit_.xor_(x64::Reg::RAX, x64::Reg::R11);
         emit_.patch_jump(done);
-        emit_.add_smart(x64::Reg::RSP, 16);
         return true;
     }
 
@@ -7080,6 +7090,114 @@ private:
                 emit_.lea(*bound, x64::Reg::RBP, sym.stack_offset);
             }
             return true;
+        }
+        if (let.init->is<ast::ArrayExpr>() && is_native_image_output() && current_fn_decl_ && current_scope_) {
+            auto res_ty = canonicalize_type(sym.type);
+            const Type& ft = res_ty ? *res_ty : sym.type;
+            if (auto* arr_ty = std::get_if<ArrayType>(&ft.kind); arr_ty && arr_ty->element && arr_ty->size && *arr_ty->size > 0) {
+                const auto& arr_lit = let.init->as<ast::ArrayExpr>();
+                std::uint8_t stride = typed_element_stride(*arr_ty->element);
+                std::size_t elem_cnt = (std::max)(*arr_ty->size, arr_lit.elements.size());
+                std::size_t total_bytes = elem_cnt * static_cast<std::size_t>(stride);
+                if (total_bytes > 0 && total_bytes <= 256 && arr_lit.elements.size() <= *arr_ty->size) {
+                    bool escapes = false;
+                    std::function<void(const ast::Expr&, bool)> scan_esc_e = [&](const ast::Expr& e, bool allow_ident) {
+                        if (escapes) return;
+                        std::visit(overloaded{
+                            [&](const ast::IdentExpr& id) {
+                                if (!allow_ident && id.name == let.name) escapes = true;
+                            },
+                            [&](const ast::IndexExpr& ix) {
+                                scan_esc_e(*ix.base, ix.base->is<ast::IdentExpr>() && ix.base->as<ast::IdentExpr>().name == let.name);
+                                scan_esc_e(*ix.index, false);
+                            },
+                            [&](const ast::BinaryExpr& b) { scan_esc_e(*b.lhs, false); scan_esc_e(*b.rhs, false); },
+                            [&](const ast::UnaryExpr& u) { scan_esc_e(*u.operand, false); },
+                            [&](const ast::CallExpr& c) { scan_esc_e(*c.callee, false); for (const auto& a : c.args) scan_esc_e(*a, false); },
+                            [&](const ast::FieldExpr& f) { scan_esc_e(*f.base, false); },
+                            [&](const ast::CastExpr& c) { scan_esc_e(*c.expr, false); },
+                            [&](const ast::ArrayExpr& a) { for (const auto& el : a.elements) scan_esc_e(*el, false); },
+                            [&](const ast::StructExpr& s) { for (const auto& [fn, fv] : s.fields) scan_esc_e(*fv, false); },
+                            [&](const auto&) {}
+                        }, e.kind);
+                    };
+                    std::function<void(const ast::Stmt&)> scan_esc_s = [&](const ast::Stmt& st) {
+                        if (escapes) return;
+                        std::visit(overloaded{
+                            [&](const ast::LetStmt& l) { if (l.init) scan_esc_e(*l.init, false); },
+                            [&](const ast::ExprStmt& es) { scan_esc_e(*es.expr, false); },
+                            [&](const ast::ReturnStmt& r) { if (r.value) scan_esc_e(*r.value, false); },
+                            [&](const ast::IfStmt& ifs) {
+                                scan_esc_e(*ifs.condition, false);
+                                for (const auto& s2 : ifs.then_block) scan_esc_s(*s2);
+                                if (ifs.else_block) for (const auto& s2 : *ifs.else_block) scan_esc_s(*s2);
+                            },
+                            [&](const ast::WhileStmt& ws) { scan_esc_e(*ws.condition, false); for (const auto& s2 : ws.body) scan_esc_s(*s2); },
+                            [&](const ast::ForStmt& fs) { scan_esc_e(*fs.iterable, false); for (const auto& s2 : fs.body) scan_esc_s(*s2); },
+                            [&](const ast::SwitchStmt& sw) {
+                                scan_esc_e(*sw.subject, false);
+                                for (const auto& br : sw.cases) { scan_esc_e(*br.value, false); for (const auto& s2 : br.body) scan_esc_s(*s2); }
+                                if (sw.else_block) for (const auto& s2 : *sw.else_block) scan_esc_s(*s2);
+                            },
+                            [&](const ast::BlockStmt& bs) { for (const auto& s2 : bs.block.stmts) scan_esc_s(*s2); },
+                            [&](const ast::DeferStmt&) { escapes = true; },
+                            [&](const auto&) {}
+                        }, st.kind);
+                    };
+                    for (const auto& st : current_fn_decl_->body_ref()) scan_esc_s(*st);
+
+                    if (!escapes) {
+                        std::int32_t aligned = static_cast<std::int32_t>((total_bytes + 7) & ~static_cast<std::size_t>(7));
+                        std::string buf_name = "__sarr_" + let.name + "_" + std::to_string(sym.stack_offset);
+                        Symbol& buf_sym = current_scope_->define(buf_name, Type::make_primitive(PrimitiveType::I64), true);
+                        if (aligned > 8) {
+                            std::int32_t extra = aligned - 8;
+                            buf_sym.stack_offset -= extra;
+                            current_scope_->next_offset -= extra;
+                        }
+                        std::int32_t data_off = buf_sym.stack_offset;
+                        stack_array_locals_[&sym] = data_off;
+                        non_null_locals_.insert(&sym);
+
+                        bool all_zero = true;
+                        for (const auto& el : arr_lit.elements) {
+                            if (!el->is<ast::LiteralExpr>()) { all_zero = false; break; }
+                            const auto& lv = el->as<ast::LiteralExpr>().value;
+                            if (auto* iv = std::get_if<std::int64_t>(&lv)) { if (*iv != 0) { all_zero = false; break; } }
+                            else if (auto* uv = std::get_if<std::uint64_t>(&lv)) { if (*uv != 0) { all_zero = false; break; } }
+                            else if (auto* dv = std::get_if<double>(&lv)) { if (std::bit_cast<std::uint64_t>(*dv) != 0) { all_zero = false; break; } }
+                            else if (auto* bv = std::get_if<bool>(&lv)) { if (*bv) { all_zero = false; break; } }
+                            else { all_zero = false; break; }
+                        }
+
+                        if (all_zero) {
+                            emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
+                            for (std::int32_t off = 0; off < aligned; off += 8) {
+                                emit_.mov_store(x64::Reg::RBP, data_off + off, x64::Reg::RAX);
+                            }
+                        } else {
+                            auto res_el = canonicalize_type(*arr_ty->element);
+                            const Type& eff_el = res_el ? *res_el : *arr_ty->element;
+                            for (std::size_t i = 0; i < arr_lit.elements.size(); ++i) {
+                                if (!generate_expr(*arr_lit.elements[i])) return false;
+                                emit_.lea(x64::Reg::RCX, x64::Reg::RBP, data_off + static_cast<std::int32_t>(i * stride));
+                                if (!emit_store_typed_to_address_in_rcx(eff_el)) return false;
+                            }
+                        }
+
+                        emit_.lea(x64::Reg::RAX, x64::Reg::RBP, data_off);
+                        if (auto bound = lookup_bound_reg(&sym)) {
+                            if (*bound != x64::Reg::RAX) emit_.mov(*bound, x64::Reg::RAX);
+                            if (!should_elide_bound_stack_slot(&sym)) {
+                                emit_.mov_store(x64::Reg::RBP, sym.stack_offset, *bound);
+                            }
+                        } else {
+                            emit_.mov_store(x64::Reg::RBP, sym.stack_offset, x64::Reg::RAX);
+                        }
+                        return true;
+                    }
+                }
+            }
         }
         auto emit_let_init_expr = [&]() -> bool {
             if (let.init->is<ast::ArrayExpr>()) {
@@ -8441,6 +8559,134 @@ private:
         if (!generate_expr(*switch_stmt.subject)) {
             return false;
         }
+
+        // fast path: dense constant-integer switch -> O(1) PC-relative jump table
+        if (!subject_is_str && switch_stmt.cases.size() >= 4) {
+            std::vector<std::int64_t> case_vals;
+            case_vals.reserve(switch_stmt.cases.size());
+            std::unordered_set<std::int64_t> seen_vals;
+            bool all_const_int = true;
+            std::int64_t min_val = (std::numeric_limits<std::int64_t>::max)();
+            std::int64_t max_val = (std::numeric_limits<std::int64_t>::min)();
+            for (const auto& branch : switch_stmt.cases) {
+                if (auto ct = infer_expr_type(*branch.value); ct && ct->is_float()) {
+                    all_const_int = false;
+                    break;
+                }
+                std::unordered_set<std::string> visiting;
+                auto lit = evaluate_constant_expr(*branch.value, visiting);
+                std::int64_t iv = 0;
+                if (!lit || !try_get_i64_immediate(*lit, iv) || !seen_vals.insert(iv).second) {
+                    all_const_int = false;
+                    break;
+                }
+                case_vals.push_back(iv);
+                if (iv < min_val) min_val = iv;
+                if (iv > max_val) max_val = iv;
+            }
+            if (all_const_int &&
+                min_val >= (std::numeric_limits<std::int32_t>::min)() &&
+                max_val <= (std::numeric_limits<std::int32_t>::max)() &&
+                max_val - min_val >= 0 &&
+                static_cast<std::uint64_t>(max_val - min_val) < 64) {
+                std::size_t span = static_cast<std::size_t>(max_val - min_val + 1);
+                if (case_vals.size() * 2 >= span) {
+                    push_scope();
+                    break_patches_.push_back({});
+                    switch_defer_roots_.push_back(current_scope_);
+                    auto pop_jt_switch = [&]() {
+                        if (!break_patches_.empty()) break_patches_.pop_back();
+                        if (!switch_defer_roots_.empty()) switch_defer_roots_.pop_back();
+                    };
+
+                    if (min_val != 0) {
+                        emit_.sub_imm(x64::Reg::RAX, static_cast<std::int32_t>(min_val));
+                    }
+                    emit_.cmp_imm(x64::Reg::RAX, static_cast<std::int32_t>(span));
+                    std::size_t default_jmp = emit_.jcc_rel32(x64::Emitter::CC_AE);
+
+                    // lea r11, [rip + disp32]
+                    emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x1D);
+                    std::size_t lea_disp_pos = emit_.buffer().pos();
+                    emit_.buffer().emit32(0);
+                    // movsxd r10, dword ptr [r11 + rax*4]
+                    emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x83);
+                    // add r11, r10
+                    emit_.add(x64::Reg::R11, x64::Reg::R10);
+                    // jmp r11
+                    emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE3);
+
+                    std::size_t table_pos = emit_.buffer().pos();
+                    emit_.buffer().patch32(lea_disp_pos, static_cast<std::uint32_t>(table_pos - (lea_disp_pos + 4)));
+                    for (std::size_t s = 0; s < span; ++s) {
+                        emit_.buffer().emit32(0);
+                    }
+
+                    std::vector<bool> slot_filled(span, false);
+                    std::vector<std::size_t> done_patches;
+                    for (std::size_t ci = 0; ci < switch_stmt.cases.size(); ++ci) {
+                        std::size_t case_pos = emit_.buffer().pos();
+                        emit_.note_jump_target(case_pos);
+                        std::size_t slot = static_cast<std::size_t>(case_vals[ci] - min_val);
+                        slot_filled[slot] = true;
+                        emit_.buffer().patch32(table_pos + slot * 4, static_cast<std::uint32_t>(static_cast<std::int32_t>(case_pos - table_pos)));
+
+                        push_scope();
+                        if (!generate_stmt_list(switch_stmt.cases[ci].body)) {
+                            pop_scope();
+                            pop_jt_switch();
+                            pop_scope();
+                            return false;
+                        }
+                        if (!suite_guarantees_return(switch_stmt.cases[ci].body)) {
+                            if (!emit_defers_for_scope(current_scope_)) {
+                                pop_scope();
+                                pop_jt_switch();
+                                pop_scope();
+                                return false;
+                            }
+                        }
+                        pop_scope();
+                        done_patches.push_back(emit_.jmp_rel32_placeholder());
+                    }
+
+                    std::size_t default_pos = emit_.buffer().pos();
+                    emit_.note_jump_target(default_pos);
+                    emit_.patch_jump(default_jmp);
+                    for (std::size_t s = 0; s < span; ++s) {
+                        if (!slot_filled[s]) {
+                            emit_.buffer().patch32(table_pos + s * 4, static_cast<std::uint32_t>(static_cast<std::int32_t>(default_pos - table_pos)));
+                        }
+                    }
+
+                    if (switch_stmt.else_block) {
+                        push_scope();
+                        if (!generate_stmt_list(*switch_stmt.else_block)) {
+                            pop_scope();
+                            pop_jt_switch();
+                            pop_scope();
+                            return false;
+                        }
+                        if (!suite_guarantees_return(*switch_stmt.else_block)) {
+                            if (!emit_defers_for_scope(current_scope_)) {
+                                pop_scope();
+                                pop_jt_switch();
+                                pop_scope();
+                                return false;
+                            }
+                        }
+                        pop_scope();
+                    }
+
+                    for (auto p : done_patches) emit_.patch_jump(p);
+                    for (auto p : break_patches_.back()) emit_.patch_jump(p);
+                    pop_jt_switch();
+                    pop_scope();
+                    return true;
+                }
+            }
+        }
+
         // keep subject in a frame slot so rsp stays 16-byte aligned across case calls
         push_scope();
         auto& subj_sym = current_scope_->define("__switch_subj", Type::make_primitive(PrimitiveType::I64), true);
@@ -8560,7 +8806,28 @@ private:
         if (!emit_let_init(let, *sym)) {
             return false;
         }
-        update_owned_local_after_store(sym, let.init.get());
+        if (!sym->is_mut && let.init) {
+            const ast::Expr* init_e = let.init.get();
+            while (auto* ce = std::get_if<ast::CastExpr>(&init_e->kind)) {
+                init_e = ce->expr.get();
+            }
+            bool def_nn = false;
+            if (auto* un = std::get_if<ast::UnaryExpr>(&init_e->kind); un && un->op == ast::UnaryExpr::Op::AddrOf) {
+                def_nn = true;
+            } else if (auto* call = std::get_if<ast::CallExpr>(&init_e->kind)) {
+                if (auto tn = resolve_call_target_name(*call)) {
+                    if (*tn == "malloc" || *tn == "array_new" || *tn == "new_array" || *tn == "buffer_new") {
+                        def_nn = true;
+                    }
+                }
+            }
+            if (def_nn) {
+                non_null_locals_.insert(sym);
+            }
+        }
+        if (!stack_array_locals_.contains(sym)) {
+            update_owned_local_after_store(sym, let.init.get());
+        }
         return true;
     }
 
@@ -12675,7 +12942,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             };
             scan_p_expr(*while_stmt.condition);
             for (const auto& st : while_stmt.body) scan_p_stmt(*st);
-            if (!unsafe_stmt && !hoist_ptrs.empty() && hoist_ptrs.size() <= 3) {
+            if (!unsafe_stmt && !hoist_ptrs.empty() && hoist_ptrs.size() <= 3 && while_stmt.body.size() <= 16) {
                 std::vector<std::size_t> to_slow;
                 for (const Symbol* psym : hoist_ptrs) {
                     if (auto breg = lookup_bound_reg(psym)) {
@@ -14081,23 +14348,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     // op_byte is the SSE2 opcode after the mandatory F2 prefix:
     //   0x58 = ADDSD, 0x5C = SUBSD, 0x59 = MULSD, 0x5E = DIVSD
     void emit_sse_scalar_double_op(x64::Reg dst, x64::Reg rhs, std::uint8_t op_byte) {
-        emit_.sub_imm(x64::Reg::RSP, 16);
-        emit_.mov_store(x64::Reg::RSP, 0, dst);
-        emit_.mov_store(x64::Reg::RSP, 8, rhs);
-        // movsd xmm0, [rsp]      F2 0F 10 04 24
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24);
-        // movsd xmm1, [rsp+8]    F2 0F 10 4C 24 08
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x08);
+        emit_movq_xmm_from_gp(0, dst);
+        emit_movq_xmm_from_gp(1, rhs);
         // F2 0F <op> C1   = <opsd> xmm0, xmm1
         emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
         emit_.buffer().emit8(op_byte); emit_.buffer().emit8(0xC1);
-        // movsd [rsp], xmm0      F2 0F 11 04 24
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x11); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24);
-        emit_.mov_load(dst, x64::Reg::RSP, 0);
-        emit_.add_smart(x64::Reg::RSP, 16);
+        emit_movq_gp_from_xmm(dst, 0);
     }
 
     // ucomisd xmm0, xmm1 sets ZF/PF/CF, then setcc maps to the right ordered comparison.
@@ -14110,17 +14366,8 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     //   != : setne + setp + or          (handled inline)
     void emit_sse_compare_double(x64::Reg dst, x64::Reg rhs, ast::BinaryExpr::Op op) {
         using Op = ast::BinaryExpr::Op;
-        emit_.sub_imm(x64::Reg::RSP, 16);
-        emit_.mov_store(x64::Reg::RSP, 0, dst);
-        emit_.mov_store(x64::Reg::RSP, 8, rhs);
-        // movsd xmm0, [rsp]
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x24);
-        // movsd xmm1, [rsp+8]
-        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F);
-        emit_.buffer().emit8(0x10); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x08);
-        // free the scratch slot BEFORE ucomisd so the add doesn't trash EFLAGS
-        emit_.add_smart(x64::Reg::RSP, 16);
+        emit_movq_xmm_from_gp(0, dst);
+        emit_movq_xmm_from_gp(1, rhs);
         // swap operands for < and <= so NaN (CF=1,ZF=1,PF=1) yields false under CC_A/CC_AE
         bool swap_ops = (op == Op::Lt || op == Op::Le);
         emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x0F);
@@ -15966,7 +16213,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return true;
         }
         if (auto* d = std::get_if<double>(&lit.value)) {
-            emit_.mov_imm64(x64::Reg::RAX, std::bit_cast<std::uint64_t>(*d));
+            std::uint64_t bits = std::bit_cast<std::uint64_t>(*d);
+            if (bits == 0) {
+                emit_.xor_(x64::Reg::RAX, x64::Reg::RAX);
+            } else {
+                emit_.mov_imm64(x64::Reg::RAX, bits);
+            }
             return true;
         }
         if (auto* c = std::get_if<char32_t>(&lit.value)) {
@@ -18511,6 +18763,59 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
         if (is_string_type(info.return_type)) {
             return false;
+        }
+        if (!info.decl->params.empty()) {
+            std::unordered_set<std::string> pnames;
+            for (const auto& p : info.decl->params) pnames.insert(p.name);
+            bool mutates_param = false;
+            std::function<void(const ast::Expr&)> scan_e = [&](const ast::Expr& e) {
+                if (mutates_param) return;
+                std::visit(overloaded{
+                    [&](const ast::BinaryExpr& b) {
+                        using Op = ast::BinaryExpr::Op;
+                        bool is_assign = (b.op == Op::Assign || b.op == Op::AddAssign || b.op == Op::SubAssign ||
+                                          b.op == Op::MulAssign || b.op == Op::DivAssign || b.op == Op::ModAssign ||
+                                          b.op == Op::BitAndAssign || b.op == Op::BitOrAssign || b.op == Op::BitXorAssign ||
+                                          b.op == Op::ShlAssign || b.op == Op::ShrAssign);
+                        if (is_assign && b.lhs->is<ast::IdentExpr>() && pnames.contains(b.lhs->as<ast::IdentExpr>().name)) {
+                            mutates_param = true; return;
+                        }
+                        scan_e(*b.lhs); scan_e(*b.rhs);
+                    },
+                    [&](const ast::UnaryExpr& u) {
+                        using Op = ast::UnaryExpr::Op;
+                        if ((u.op == Op::PreInc || u.op == Op::PreDec || u.op == Op::PostInc || u.op == Op::PostDec || u.op == Op::AddrOf) &&
+                            u.operand->is<ast::IdentExpr>() && pnames.contains(u.operand->as<ast::IdentExpr>().name)) {
+                            mutates_param = true; return;
+                        }
+                        scan_e(*u.operand);
+                    },
+                    [&](const ast::CallExpr& c) { scan_e(*c.callee); for (const auto& a : c.args) scan_e(*a); },
+                    [&](const ast::IndexExpr& ix) { scan_e(*ix.base); scan_e(*ix.index); },
+                    [&](const ast::FieldExpr& f) { scan_e(*f.base); },
+                    [&](const ast::CastExpr& c) { scan_e(*c.expr); },
+                    [&](const auto&) {}
+                }, e.kind);
+            };
+            std::function<void(const ast::Stmt&)> scan_s = [&](const ast::Stmt& st) {
+                if (mutates_param) return;
+                std::visit(overloaded{
+                    [&](const ast::LetStmt& l) { if (l.init) scan_e(*l.init); },
+                    [&](const ast::ExprStmt& es) { scan_e(*es.expr); },
+                    [&](const ast::ReturnStmt& r) { if (r.value) scan_e(*r.value); },
+                    [&](const ast::IfStmt& ifs) {
+                        scan_e(*ifs.condition);
+                        for (const auto& s2 : ifs.then_block) scan_s(*s2);
+                        if (ifs.else_block) for (const auto& s2 : *ifs.else_block) scan_s(*s2);
+                    },
+                    [&](const ast::WhileStmt& ws) { scan_e(*ws.condition); for (const auto& s2 : ws.body) scan_s(*s2); },
+                    [&](const ast::ForStmt& fs) { scan_e(*fs.iterable); for (const auto& s2 : fs.body) scan_s(*s2); },
+                    [&](const ast::BlockStmt& bs) { for (const auto& s2 : bs.block.stmts) scan_s(*s2); },
+                    [&](const auto&) {}
+                }, st.kind);
+            };
+            for (const auto& st : info.decl->body_ref()) scan_s(*st);
+            if (mutates_param) return false;
         }
         for (const auto& param_type : info.param_types) {
             if (is_string_type(param_type)) {

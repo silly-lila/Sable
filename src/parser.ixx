@@ -1869,7 +1869,7 @@ private:
         if (!then_block) return std::nullopt;
 
         std::optional<ast::StmtSuite> else_block;
-        if (match(TokenKind::Else)) {
+        if (check(TokenKind::Else) && peek(1).kind != TokenKind::Colon && match(TokenKind::Else)) {
             else_block = parse_stmt_suite_or_single(
                 "parse_if_stmt_else",
                 "expected '}' after else body");
