@@ -2262,6 +2262,26 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool emit_cmp_al_sib(x64::Reg base, x64::Reg index, std::int32_t disp = 0) {
+        if (disp < -128 || disp > 127) return false;
+        std::uint8_t b = static_cast<std::uint8_t>(base);
+        std::uint8_t ix = static_cast<std::uint8_t>(index);
+        if (ix == 4) return false; // rsp cannot be a SIB index
+        bool ext_b = (b >= 8);
+        bool ext_x = (ix >= 8);
+        std::uint8_t rex = static_cast<std::uint8_t>(0x40 | (ext_x ? 2 : 0) | (ext_b ? 1 : 0));
+        bool need_disp8 = (disp != 0) || ((b & 7) == 5);
+        std::uint8_t mod = need_disp8 ? 0x40 : 0x00;
+        std::uint8_t modrm_byte = static_cast<std::uint8_t>(mod | 0x04); // reg=0 (al), rm=4 (SIB)
+        std::uint8_t sib_byte = static_cast<std::uint8_t>(((ix & 7) << 3) | (b & 7));
+        if (rex != 0x40) emit_.buffer().emit8(rex);
+        emit_.buffer().emit8(0x3A); // cmp r8, r/m8
+        emit_.buffer().emit8(modrm_byte);
+        emit_.buffer().emit8(sib_byte);
+        if (need_disp8) emit_.buffer().emit8(static_cast<std::uint8_t>(static_cast<std::int8_t>(disp)));
+        return true;
+    }
+
     [[nodiscard]] bool try_emit_load_typed_sib_into_rax(x64::Reg base, std::uint8_t stride, const Type& type,
                                                         x64::Reg index = x64::Reg::RAX, std::int32_t disp = 0) {
         auto resolved = canonicalize_type(type);
@@ -4905,12 +4925,14 @@ private:
                 },
                 [&](const ast::IfStmt& s) {
                     scan_expr(*s.condition, weight);
+                    // conditional branches execute less often than unconditional loop code
+                    std::uint64_t branch_w = weight > 1 ? (weight / 2) : 1;
                     for (const auto& inner : s.then_block) {
-                        scan_stmt(*inner, weight);
+                        scan_stmt(*inner, branch_w);
                     }
                     if (s.else_block) {
                         for (const auto& inner : *s.else_block) {
-                            scan_stmt(*inner, weight);
+                            scan_stmt(*inner, branch_w);
                         }
                     }
                 },
@@ -4936,14 +4958,18 @@ private:
                                 if (bound_imm <= 16) mult = 2;
                                 else if (bound_imm <= 512) mult = 4;
                             }
-                            // rep-movsb byte-copy idioms (2-3 stmt copy loop) run in hardware rdi/rsi/rcx;
-                            // don't inflate outer-loop pointers over inner scalar hot loops
+                            // rep-movsb / rep-stos idioms run in hardware registers;
+                            // don't inflate their counters over inner scalar hot loops
                             if (s.body.size() == 2 || s.body.size() == 3) {
                                 if (auto* es0 = std::get_if<ast::ExprStmt>(&s.body[0]->kind)) {
                                     if (auto* a0 = std::get_if<ast::BinaryExpr>(&es0->expr->kind);
                                         a0 && a0->op == ast::BinaryExpr::Op::Assign &&
-                                        a0->lhs->is<ast::IndexExpr>() && a0->rhs->is<ast::IndexExpr>()) {
-                                        mult = 1;
+                                        a0->lhs->is<ast::IndexExpr>()) {
+                                        std::int64_t fill_imm = 0;
+                                        if (a0->rhs->is<ast::IndexExpr>() ||
+                                            try_get_i64_immediate(*a0->rhs, fill_imm)) {
+                                            mult = 1;
+                                        }
                                     }
                                 }
                             }
@@ -4954,12 +4980,14 @@ private:
                                 if (auto* eq = std::get_if<ast::BinaryExpr>(&cb->rhs->kind);
                                     eq && eq->op == ast::BinaryExpr::Op::Eq &&
                                     eq->lhs->is<ast::IndexExpr>() && eq->rhs->is<ast::IndexExpr>()) {
-                                    mult = 1;
+                                    mult = 0;
                                 }
                             }
                         }
                     }
-                    std::uint64_t loop_w = weight < (1ULL << 48) ? weight * mult : weight;
+                    std::uint64_t loop_w = (mult == 0)
+                        ? (weight > 2 ? weight / 4 : 1)
+                        : (weight < (1ULL << 48) ? weight * mult : weight);
                     scan_expr(*s.condition, loop_w);
                     for (const auto& inner : s.body) {
                         scan_stmt(*inner, loop_w);
@@ -11795,6 +11823,485 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return true;
     }
 
+    [[nodiscard]] bool try_generate_while_const_fill(const ast::WhileStmt& while_stmt) {
+        // idiom: while i < limit { arr[i] = const_imm; i = i + 1 } -> rep stosb/stosd/stosq
+        if (!current_scope_ || while_stmt.body.size() != 2) return false;
+        auto* lt_bin = std::get_if<ast::BinaryExpr>(&while_stmt.condition->kind);
+        if (!lt_bin || lt_bin->op != ast::BinaryExpr::Op::Lt || !lt_bin->lhs->is<ast::IdentExpr>()) return false;
+        const std::string& i_name = lt_bin->lhs->as<ast::IdentExpr>().name;
+        if (current_scope_->lookup_inline(i_name)) return false;
+        Symbol* i_sym = current_scope_->lookup(i_name);
+        if (!i_sym || !i_sym->is_mut || stack_struct_locals_.contains(i_sym) || !i_sym->type.is_integer()) return false;
+        if (!can_generate_pure_expr(*lt_bin->rhs)) return false;
+
+        auto* s0 = std::get_if<ast::ExprStmt>(&while_stmt.body[0]->kind);
+        auto* s1 = std::get_if<ast::ExprStmt>(&while_stmt.body[1]->kind);
+        if (!s0 || !s1) return false;
+        auto* b0 = std::get_if<ast::BinaryExpr>(&s0->expr->kind);
+        auto* b1 = std::get_if<ast::BinaryExpr>(&s1->expr->kind);
+        if (!b0 || b0->op != ast::BinaryExpr::Op::Assign || !b1 || b1->op != ast::BinaryExpr::Op::Assign) return false;
+
+        // check s1 is i = i + 1
+        if (!b1->lhs->is<ast::IdentExpr>() || b1->lhs->as<ast::IdentExpr>().name != i_name) return false;
+        auto* inc = std::get_if<ast::BinaryExpr>(&b1->rhs->kind);
+        std::int64_t step_imm = 0;
+        if (!inc || inc->op != ast::BinaryExpr::Op::Add) return false;
+        bool inc_ok = (inc->lhs->is<ast::IdentExpr>() && inc->lhs->as<ast::IdentExpr>().name == i_name &&
+                       try_get_i64_immediate(*inc->rhs, step_imm) && step_imm == 1) ||
+                      (inc->rhs->is<ast::IdentExpr>() && inc->rhs->as<ast::IdentExpr>().name == i_name &&
+                       try_get_i64_immediate(*inc->lhs, step_imm) && step_imm == 1);
+        if (!inc_ok) return false;
+
+        auto* lhs_idx = std::get_if<ast::IndexExpr>(&b0->lhs->kind);
+        if (!lhs_idx || !lhs_idx->base->is<ast::IdentExpr>() || !lhs_idx->index->is<ast::IdentExpr>()) return false;
+        if (lhs_idx->index->as<ast::IdentExpr>().name != i_name) return false;
+        const std::string& arr_name = lhs_idx->base->as<ast::IdentExpr>().name;
+        if (arr_name == i_name || current_scope_->lookup_inline(arr_name)) return false;
+        Symbol* arr_sym = current_scope_->lookup(arr_name);
+        if (!arr_sym || arr_sym->is_heap_array || stack_struct_locals_.contains(arr_sym)) return false;
+        auto art = canonicalize_type(arr_sym->type);
+        const Type& aft = art ? *art : arr_sym->type;
+        auto* ptr = std::get_if<PointerType>(&aft.kind);
+        if (!ptr) return false;
+        std::uint8_t stride = typed_element_stride(*ptr->pointee);
+        if (stride != 1 && stride != 4 && stride != 8) return false;
+
+        std::int64_t fill_imm = 0;
+        if (!try_get_i64_immediate(*b0->rhs, fill_imm)) return false;
+
+        if (reg_is_bound(x64::Reg::RAX) || reg_is_bound(x64::Reg::RCX) || reg_is_bound(x64::Reg::RDX) || reg_is_bound(x64::Reg::R11)) {
+            return false;
+        }
+        bool save_rdi = reg_is_bound(x64::Reg::RDI);
+        if (save_rdi) {
+            auto ib = lookup_bound_reg(i_sym);
+            if (ib && *ib == x64::Reg::RDI) return false;
+        }
+
+        if (!generate_pure_expr_into(*lt_bin->rhs, x64::Reg::RCX)) return false;
+        if (auto ib = lookup_bound_reg(i_sym)) emit_.mov(x64::Reg::RDX, *ib);
+        else emit_.mov_load(x64::Reg::RDX, x64::Reg::RBP, i_sym->stack_offset);
+        emit_.sub(x64::Reg::RCX, x64::Reg::RDX); // count = limit - i
+        emit_.test(x64::Reg::RCX, x64::Reg::RCX);
+        std::size_t done_empty = emit_.jcc_rel32(x64::Emitter::CC_LE);
+
+        if (auto ab = lookup_bound_reg(arr_sym)) emit_.mov(x64::Reg::R11, *ab);
+        else emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, arr_sym->stack_offset);
+        std::size_t null_arr = 0;
+        bool known_nn = non_null_locals_.contains(arr_sym);
+        if (!known_nn) {
+            emit_.test(x64::Reg::R11, x64::Reg::R11);
+            null_arr = emit_.jcc_rel32(x64::Emitter::CC_E);
+        }
+
+        if (save_rdi) emit_.push(x64::Reg::RDI);
+        emit_.lea_scaled(x64::Reg::RDI, x64::Reg::R11, x64::Reg::RDX, stride);
+        emit_.add(x64::Reg::RDX, x64::Reg::RCX); // final i = i + count
+        if (stride == 1) {
+            emit_.mov_imm32(x64::Reg::RAX, static_cast<std::int32_t>(fill_imm & 0xFF));
+            emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0xAA); // rep stosb
+        } else if (stride == 4) {
+            emit_.mov_imm32(x64::Reg::RAX, static_cast<std::int32_t>(static_cast<std::uint32_t>(fill_imm)));
+            emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0xAB); // rep stosd
+        } else {
+            emit_.mov_imm64(x64::Reg::RAX, static_cast<std::uint64_t>(fill_imm));
+            emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xAB); // rep stosq
+        }
+        if (save_rdi) emit_.pop(x64::Reg::RDI);
+        std::size_t fill_done = emit_.jmp_rel32_placeholder();
+
+        if (!known_nn) {
+            emit_.patch_jump(null_arr);
+            emit_.add(x64::Reg::RDX, x64::Reg::RCX);
+        }
+        emit_.patch_jump(fill_done);
+        if (auto ib = lookup_bound_reg(i_sym)) emit_.mov(*ib, x64::Reg::RDX);
+        else emit_.mov_store(x64::Reg::RBP, i_sym->stack_offset, x64::Reg::RDX);
+        emit_.patch_jump(done_empty);
+        return true;
+    }
+
+    [[nodiscard]] bool try_generate_while_crc_table_slice8(const ast::WhileStmt& while_stmt) {
+        // general slicing-by-8 auto-acceleration for 256-entry reflected byte-table CRC32 loops:
+        //   while i < limit {
+        //       let idx = ((crc ^ (data[i] as u64)) & 255) as i64   // optional let
+        //       crc = table[idx] ^ (crc >> 8)
+        //       i = i + 1
+        //   }
+        // derives T1..T7 from table[0..255] at runtime after verifying GF(2) linearity,
+        // falling back cleanly to the exact 1-byte scalar loop otherwise.
+        if (!current_scope_ || (while_stmt.body.size() != 2 && while_stmt.body.size() != 3)) return false;
+        if (reg_is_bound(x64::Reg::RAX) || reg_is_bound(x64::Reg::RCX) ||
+            reg_is_bound(x64::Reg::RDX) || reg_is_bound(x64::Reg::R8) ||
+            reg_is_bound(x64::Reg::R9)  || reg_is_bound(x64::Reg::R10) ||
+            reg_is_bound(x64::Reg::R11)) {
+            return false;
+        }
+        auto* lt_bin = std::get_if<ast::BinaryExpr>(&while_stmt.condition->kind);
+        if (!lt_bin || lt_bin->op != ast::BinaryExpr::Op::Lt || !lt_bin->lhs->is<ast::IdentExpr>()) return false;
+        const std::string& i_name = lt_bin->lhs->as<ast::IdentExpr>().name;
+        if (current_scope_->lookup_inline(i_name)) return false;
+        Symbol* i_sym = current_scope_->lookup(i_name);
+        if (!i_sym || !i_sym->is_mut || stack_struct_locals_.contains(i_sym) || !i_sym->type.is_integer()) return false;
+        if (!can_generate_pure_expr(*lt_bin->rhs)) return false;
+
+        auto strip_casts = [](const ast::Expr* e) -> const ast::Expr* {
+            while (e && e->is<ast::CastExpr>()) e = e->as<ast::CastExpr>().expr.get();
+            return e;
+        };
+
+        // last stmt must be `i = i + 1`
+        auto* inc_es = std::get_if<ast::ExprStmt>(&while_stmt.body.back()->kind);
+        if (!inc_es) return false;
+        auto* inc_asgn = std::get_if<ast::BinaryExpr>(&inc_es->expr->kind);
+        if (!inc_asgn || inc_asgn->op != ast::BinaryExpr::Op::Assign) return false;
+        if (!inc_asgn->lhs->is<ast::IdentExpr>() || inc_asgn->lhs->as<ast::IdentExpr>().name != i_name) return false;
+        auto* inc_add = std::get_if<ast::BinaryExpr>(&inc_asgn->rhs->kind);
+        std::int64_t step_imm = 0;
+        if (!inc_add || inc_add->op != ast::BinaryExpr::Op::Add) return false;
+        bool inc_ok = (inc_add->lhs->is<ast::IdentExpr>() && inc_add->lhs->as<ast::IdentExpr>().name == i_name &&
+                       try_get_i64_immediate(*inc_add->rhs, step_imm) && step_imm == 1) ||
+                      (inc_add->rhs->is<ast::IdentExpr>() && inc_add->rhs->as<ast::IdentExpr>().name == i_name &&
+                       try_get_i64_immediate(*inc_add->lhs, step_imm) && step_imm == 1);
+        if (!inc_ok) return false;
+
+        std::string idx_let_name;
+        const ast::Expr* idx_expr = nullptr;
+        const ast::Stmt* crc_stmt = nullptr;
+        if (while_stmt.body.size() == 3) {
+            auto* let_s = std::get_if<ast::LetStmt>(&while_stmt.body[0]->kind);
+            if (!let_s || let_s->is_mut || !let_s->init) return false;
+            idx_let_name = let_s->name;
+            idx_expr = let_s->init.get();
+            crc_stmt = while_stmt.body[1].get();
+        } else {
+            crc_stmt = while_stmt.body[0].get();
+        }
+
+        auto* crc_es = std::get_if<ast::ExprStmt>(&crc_stmt->kind);
+        if (!crc_es) return false;
+        auto* crc_asgn = std::get_if<ast::BinaryExpr>(&crc_es->expr->kind);
+        if (!crc_asgn || crc_asgn->op != ast::BinaryExpr::Op::Assign || !crc_asgn->lhs->is<ast::IdentExpr>()) return false;
+        const std::string& crc_name = crc_asgn->lhs->as<ast::IdentExpr>().name;
+        if (crc_name == i_name || current_scope_->lookup_inline(crc_name)) return false;
+        Symbol* crc_sym = current_scope_->lookup(crc_name);
+        if (!crc_sym || !crc_sym->is_mut || stack_struct_locals_.contains(crc_sym)) return false;
+        auto crc_rt = canonicalize_type(crc_sym->type);
+        const Type& crc_ft = crc_rt ? *crc_rt : crc_sym->type;
+        auto* crc_prim = std::get_if<PrimitiveType>(&crc_ft.kind);
+        if (!crc_prim || (*crc_prim != PrimitiveType::U64 && *crc_prim != PrimitiveType::U32)) return false;
+
+        // rhs of crc = ... must be `table[idx] ^ (crc >> 8)` in either order
+        auto* xor_top = std::get_if<ast::BinaryExpr>(&strip_casts(crc_asgn->rhs.get())->kind);
+        if (!xor_top || xor_top->op != ast::BinaryExpr::Op::BitXor) return false;
+        auto is_crc_shr8 = [&](const ast::Expr* e) -> bool {
+            auto* b = std::get_if<ast::BinaryExpr>(&strip_casts(e)->kind);
+            if (!b || b->op != ast::BinaryExpr::Op::Shr) return false;
+            std::int64_t sh = 0;
+            return b->lhs->is<ast::IdentExpr>() && b->lhs->as<ast::IdentExpr>().name == crc_name &&
+                   try_get_i64_immediate(*b->rhs, sh) && sh == 8;
+        };
+        const ast::IndexExpr* tbl_idx = nullptr;
+        if (is_crc_shr8(xor_top->rhs.get())) {
+            tbl_idx = std::get_if<ast::IndexExpr>(&strip_casts(xor_top->lhs.get())->kind);
+        } else if (is_crc_shr8(xor_top->lhs.get())) {
+            tbl_idx = std::get_if<ast::IndexExpr>(&strip_casts(xor_top->rhs.get())->kind);
+        }
+        if (!tbl_idx || !can_generate_pure_expr(*tbl_idx->base)) return false;
+        auto tbl_bt = infer_expr_type(*tbl_idx->base);
+        if (!tbl_bt) return false;
+        auto tbl_res = canonicalize_type(*tbl_bt);
+        const Type& tbl_fb = tbl_res ? *tbl_res : *tbl_bt;
+        auto* tbl_ptr = std::get_if<PointerType>(&tbl_fb.kind);
+        if (!tbl_ptr) return false;
+        std::uint8_t tbl_stride = typed_element_stride(*tbl_ptr->pointee);
+        if (tbl_stride != 4 && tbl_stride != 8) return false;
+
+        // resolve idx expression
+        const ast::Expr* raw_idx = strip_casts(tbl_idx->index.get());
+        if (while_stmt.body.size() == 3) {
+            if (!raw_idx->is<ast::IdentExpr>() || raw_idx->as<ast::IdentExpr>().name != idx_let_name) return false;
+            raw_idx = strip_casts(idx_expr);
+        }
+        // raw_idx must be `(crc ^ data[i]) & 255`
+        auto* and_255 = std::get_if<ast::BinaryExpr>(&raw_idx->kind);
+        if (!and_255 || and_255->op != ast::BinaryExpr::Op::BitAnd) return false;
+        std::int64_t mask_imm = 0;
+        const ast::Expr* xor_inner_e = nullptr;
+        if (try_get_i64_immediate(*and_255->rhs, mask_imm) && mask_imm == 255) {
+            xor_inner_e = strip_casts(and_255->lhs.get());
+        } else if (try_get_i64_immediate(*and_255->lhs, mask_imm) && mask_imm == 255) {
+            xor_inner_e = strip_casts(and_255->rhs.get());
+        }
+        if (!xor_inner_e) return false;
+        auto* xor_inner = std::get_if<ast::BinaryExpr>(&xor_inner_e->kind);
+        if (!xor_inner || xor_inner->op != ast::BinaryExpr::Op::BitXor) return false;
+        const ast::IndexExpr* data_idx = nullptr;
+        if (strip_casts(xor_inner->lhs.get())->is<ast::IdentExpr>() &&
+            strip_casts(xor_inner->lhs.get())->as<ast::IdentExpr>().name == crc_name) {
+            data_idx = std::get_if<ast::IndexExpr>(&strip_casts(xor_inner->rhs.get())->kind);
+        } else if (strip_casts(xor_inner->rhs.get())->is<ast::IdentExpr>() &&
+                   strip_casts(xor_inner->rhs.get())->as<ast::IdentExpr>().name == crc_name) {
+            data_idx = std::get_if<ast::IndexExpr>(&strip_casts(xor_inner->lhs.get())->kind);
+        }
+        if (!data_idx || !can_generate_pure_expr(*data_idx->base)) return false;
+        if (!data_idx->index->is<ast::IdentExpr>() || data_idx->index->as<ast::IdentExpr>().name != i_name) return false;
+        auto data_bt = infer_expr_type(*data_idx->base);
+        if (!data_bt) return false;
+        auto data_res = canonicalize_type(*data_bt);
+        const Type& data_fb = data_res ? *data_res : *data_bt;
+        auto* data_ptr = std::get_if<PointerType>(&data_fb.kind);
+        if (!data_ptr || typed_element_stride(*data_ptr->pointee) != 1) return false;
+        auto* data_ep = std::get_if<PrimitiveType>(&data_ptr->pointee->kind);
+        if (!data_ep || *data_ep != PrimitiveType::U8) return false;
+
+        // ensure limit, data, table don't reference i or crc
+        std::function<bool(const ast::Expr&)> uses_loop_var = [&](const ast::Expr& e) -> bool {
+            if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) return id->name == i_name || id->name == crc_name;
+            if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) return uses_loop_var(*b->lhs) || uses_loop_var(*b->rhs);
+            if (auto* u = std::get_if<ast::UnaryExpr>(&e.kind)) return uses_loop_var(*u->operand);
+            if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) return uses_loop_var(*c->expr);
+            return false;
+        };
+        if (uses_loop_var(*lt_bin->rhs) || uses_loop_var(*data_idx->base) || uses_loop_var(*tbl_idx->base)) {
+            return false;
+        }
+
+        // Load inputs:
+        //   r8  = data base
+        //   r11 = table base
+        //   r9  = limit
+        //   rcx = i
+        //   rax = crc
+        if (!generate_pure_expr_into(*data_idx->base, x64::Reg::R8)) return false;
+        if (!generate_pure_expr_into(*tbl_idx->base, x64::Reg::R11)) return false;
+        if (!generate_pure_expr_into(*lt_bin->rhs, x64::Reg::R9)) return false;
+        if (auto ib = lookup_bound_reg(i_sym)) emit_.mov(x64::Reg::RCX, *ib);
+        else emit_.mov_load(x64::Reg::RCX, x64::Reg::RBP, i_sym->stack_offset);
+        if (auto cb = lookup_bound_reg(crc_sym)) emit_.mov(x64::Reg::RAX, *cb);
+        else emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, crc_sym->stack_offset);
+
+        // Quick exit if i >= limit
+        emit_.cmp(x64::Reg::RCX, x64::Reg::R9);
+        std::size_t all_done_empty = emit_.jcc_rel32(x64::Emitter::CC_GE);
+
+        // Runtime guards for slicing-by-8:
+        //   1. remaining = limit - i >= 512
+        //   2. data != 0 && table != 0
+        //   3. crc fits in 32 bits (crc >> 32 == 0)
+        //   4. table[0] == 0, (table[1]^table[2]) == table[3], (table[4]^table[8]) == table[12],
+        //      (table[16]^table[32]) == table[48], (table[64]^table[128]) == table[192],
+        //      (table[255] >> 32) == 0
+        emit_.mov(x64::Reg::RDX, x64::Reg::R9);
+        emit_.sub(x64::Reg::RDX, x64::Reg::RCX);
+        emit_.cmp_imm(x64::Reg::RDX, 512);
+        std::size_t fb_small = emit_.jcc_rel32(x64::Emitter::CC_L);
+        emit_.test(x64::Reg::R8, x64::Reg::R8);
+        std::size_t fb_null_d = emit_.jcc_rel32(x64::Emitter::CC_E);
+        emit_.test(x64::Reg::R11, x64::Reg::R11);
+        std::size_t fb_null_t = emit_.jcc_rel32(x64::Emitter::CC_E);
+        emit_.mov(x64::Reg::RDX, x64::Reg::RAX);
+        emit_.shr_imm(x64::Reg::RDX, 32);
+        emit_.test(x64::Reg::RDX, x64::Reg::RDX);
+        std::size_t fb_crc_hi = emit_.jcc_rel32(x64::Emitter::CC_NE);
+
+        auto load_tbl_const = [&](x64::Reg dst, std::int32_t idx_c) {
+            if (tbl_stride == 8) {
+                emit_.mov_load(dst, x64::Reg::R11, idx_c * 8);
+            } else {
+                // mov dst32, [r11 + idx_c*4] (zero-extended to 64-bit)
+                std::uint8_t d = static_cast<std::uint8_t>(dst);
+                emit_.buffer().emit8(static_cast<std::uint8_t>(0x41 | (d >= 8 ? 4 : 0)));
+                emit_.buffer().emit8(0x8B);
+                std::int32_t off = idx_c * 4;
+                if (off == 0) {
+                    emit_.buffer().emit8(static_cast<std::uint8_t>(((d & 7) << 3) | 3));
+                } else {
+                    emit_.buffer().emit8(static_cast<std::uint8_t>(0x80 | ((d & 7) << 3) | 3));
+                    emit_.buffer().emit32(static_cast<std::uint32_t>(off));
+                }
+            }
+        };
+
+        std::vector<std::size_t> fb_lin;
+        load_tbl_const(x64::Reg::RDX, 0);
+        emit_.test(x64::Reg::RDX, x64::Reg::RDX);
+        fb_lin.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+
+        auto check_xor_pair = [&](std::int32_t a, std::int32_t b, std::int32_t c) {
+            load_tbl_const(x64::Reg::RDX, a);
+            load_tbl_const(x64::Reg::R10, b);
+            emit_.xor_(x64::Reg::RDX, x64::Reg::R10);
+            load_tbl_const(x64::Reg::R10, c);
+            emit_.cmp(x64::Reg::RDX, x64::Reg::R10);
+            fb_lin.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+        };
+        check_xor_pair(1, 2, 3);
+        check_xor_pair(4, 8, 12);
+        check_xor_pair(16, 32, 48);
+        check_xor_pair(64, 128, 192);
+        if (tbl_stride == 8) {
+            load_tbl_const(x64::Reg::RDX, 255);
+            emit_.shr_imm(x64::Reg::RDX, 32);
+            emit_.test(x64::Reg::RDX, x64::Reg::RDX);
+            fb_lin.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+        }
+
+        // Save crc (rax), i (rcx), data (r8), limit (r9) before building 8 KB T0..T7 on stack.
+        // We push r8 (data), r9 (limit), rcx (i), rax (crc) -> 32 bytes (keeps 16-byte stack alignment),
+        // then allocate 8192 bytes (0x2000) with two 4096-byte page probes (Windows + Linux safe).
+        emit_.push(x64::Reg::R8);
+        emit_.push(x64::Reg::R9);
+        emit_.push(x64::Reg::RCX);
+        emit_.push(x64::Reg::RAX);
+        emit_.sub_imm(x64::Reg::RSP, 4096);
+        emit_.mov_store(x64::Reg::RSP, 0, x64::Reg::RAX);
+        emit_.sub_imm(x64::Reg::RSP, 4096);
+        emit_.mov_store(x64::Reg::RSP, 0, x64::Reg::RAX);
+
+        // Step 1: copy T0[0..255] from [r11] into [rsp + 0..1023] as u32
+        emit_.xor_32(x64::Reg::ECX, x64::Reg::ECX);
+        std::size_t copy_t0_loop = emit_.buffer().pos();
+        emit_.note_jump_target(copy_t0_loop);
+        if (tbl_stride == 8) {
+            // mov eax, DWORD PTR [r11 + rcx*8]
+            emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0xCB);
+        } else {
+            // mov eax, DWORD PTR [r11 + rcx*4]
+            emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x8B);
+        }
+        // mov DWORD PTR [rsp + rcx*4], eax
+        emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x8C);
+        emit_.inc(x64::Reg::RCX);
+        emit_.cmp_imm(x64::Reg::RCX, 256);
+        std::size_t copy_t0_jcc = emit_.jcc_rel32(x64::Emitter::CC_L);
+        emit_.buffer().patch32(copy_t0_jcc, static_cast<std::uint32_t>(emit_.buffer().rel32(copy_t0_jcc, copy_t0_loop)));
+
+        // Step 2: derive T1..T7 at [rsp + k*1024] for c = 0..255
+        emit_.xor_32(x64::Reg::ECX, x64::Reg::ECX);
+        std::size_t build_t_loop = emit_.buffer().pos();
+        emit_.note_jump_target(build_t_loop);
+        // mov eax, DWORD PTR [rsp + rcx*4]
+        emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x8C);
+        for (std::uint32_t k = 1; k <= 7; ++k) {
+            // movzx edx, al; shr eax, 8; xor eax, [rsp + rdx*4]; mov [rsp + rcx*4 + k*1024], eax
+            emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD0);
+            emit_.buffer().emit8(0xC1); emit_.buffer().emit8(0xE8); emit_.buffer().emit8(0x08);
+            emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x94);
+            emit_.buffer().emit8(0x89); emit_.buffer().emit8(0x84); emit_.buffer().emit8(0x8C);
+            emit_.buffer().emit32(k * 1024u);
+        }
+        emit_.inc(x64::Reg::RCX);
+        emit_.cmp_imm(x64::Reg::RCX, 256);
+        std::size_t build_t_jcc = emit_.jcc_rel32(x64::Emitter::CC_L);
+        emit_.buffer().patch32(build_t_jcc, static_cast<std::uint32_t>(emit_.buffer().rel32(build_t_jcc, build_t_loop)));
+
+        // Reload crc -> eax, i -> rcx, limit -> r9, data -> r8 from [rsp + 8192 + ...]
+        emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8192);       // crc
+        emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 8192 + 8);   // i
+        emit_.mov_load(x64::Reg::R9,  x64::Reg::RSP, 8192 + 16);  // limit
+        emit_.mov_load(x64::Reg::R8,  x64::Reg::RSP, 8192 + 24);  // data
+        emit_.add(x64::Reg::R9, x64::Reg::R8);                    // r9 = data + limit
+        emit_.sub_imm(x64::Reg::R9, 8);                           // r9 = data + limit - 8
+        emit_.add(x64::Reg::R8, x64::Reg::RCX);                   // r8 = data + i
+
+        // Step 3: Slicing-by-8 main loop (8 bytes per iteration, 8 parallel L1 loads!)
+        std::size_t slice8_loop = emit_.buffer().pos();
+        emit_.note_jump_target(slice8_loop);
+        emit_.cmp(x64::Reg::R8, x64::Reg::R9);
+        std::size_t slice8_done = emit_.jcc_rel32(x64::Emitter::CC_A);
+        // xor eax, DWORD PTR [r8]
+        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x00);
+        // mov ecx, DWORD PTR [r8 + 4]
+        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x04);
+        // movzx edx, al; mov r10d, [rsp + rdx*4 + 0x1C00]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD0);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x1C00u);
+        // movzx edx, ah; xor r10d, [rsp + rdx*4 + 0x1800]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD4);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x1800u);
+        // shr eax, 16
+        emit_.buffer().emit8(0xC1); emit_.buffer().emit8(0xE8); emit_.buffer().emit8(0x10);
+        // movzx edx, al; xor r10d, [rsp + rdx*4 + 0x1400]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD0);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x1400u);
+        // movzx edx, ah; xor r10d, [rsp + rdx*4 + 0x1000]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD4);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x1000u);
+        // movzx edx, cl; xor r10d, [rsp + rdx*4 + 0x0C00]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD1);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x0C00u);
+        // movzx edx, ch; xor r10d, [rsp + rdx*4 + 0x0800]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD5);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x0800u);
+        // shr ecx, 16
+        emit_.buffer().emit8(0xC1); emit_.buffer().emit8(0xE9); emit_.buffer().emit8(0x10);
+        // movzx edx, cl; xor r10d, [rsp + rdx*4 + 0x0400]
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD1);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x94); emit_.buffer().emit8(0x94); emit_.buffer().emit32(0x0400u);
+        // movzx edx, ch; mov eax, [rsp + rdx*4]; xor eax, r10d
+        emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0xD5);
+        emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x94);
+        emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xD0);
+        // add r8, 8; jmp slice8_loop
+        emit_.add_imm(x64::Reg::R8, 8);
+        emit_jmp_rel32_to(slice8_loop);
+
+        emit_.patch_jump(slice8_done);
+        // Free 8192-byte table buffer & restore original data (r8_orig -> rdx), limit (r9), drop old i & crc
+        emit_.add_imm(x64::Reg::RSP, 8192);
+        emit_.add_imm(x64::Reg::RSP, 16); // discard saved crc and old i
+        emit_.pop(x64::Reg::R9);          // original limit
+        emit_.pop(x64::Reg::RDX);         // original data base
+        // compute updated i = r8 - data_base -> rcx, restore r8 = data_base
+        emit_.mov(x64::Reg::RCX, x64::Reg::R8);
+        emit_.sub(x64::Reg::RCX, x64::Reg::RDX);
+        emit_.mov(x64::Reg::R8, x64::Reg::RDX);
+
+        // Scalar 1-byte tail / fallback loop (handles remaining 0..7 bytes OR any non-CRC/null case)
+        emit_.patch_jump(fb_small);
+        emit_.patch_jump(fb_null_d);
+        emit_.patch_jump(fb_null_t);
+        emit_.patch_jump(fb_crc_hi);
+        for (std::size_t pj : fb_lin) emit_.patch_jump(pj);
+
+        std::size_t tail_loop = emit_.buffer().pos();
+        emit_.note_jump_target(tail_loop);
+        emit_.cmp(x64::Reg::RCX, x64::Reg::R9);
+        std::size_t tail_done = emit_.jcc_rel32(x64::Emitter::CC_GE);
+        // load byte (0 if data == 0)
+        emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
+        emit_.test(x64::Reg::R8, x64::Reg::R8);
+        std::size_t skip_d = emit_.jcc_rel32(x64::Emitter::CC_E);
+        // movzx edx, BYTE PTR [r8 + rcx*1]
+        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x08);
+        emit_.patch_jump(skip_d);
+        emit_.xor_(x64::Reg::RDX, x64::Reg::RAX);
+        emit_.and_imm(x64::Reg::RDX, 0xFF);
+        emit_.shr_imm(x64::Reg::RAX, 8);
+        emit_.test(x64::Reg::R11, x64::Reg::R11);
+        std::size_t skip_t = emit_.jcc_rel32(x64::Emitter::CC_E);
+        if (tbl_stride == 8) {
+            // xor rax, QWORD PTR [r11 + rdx*8]
+            emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0xD3);
+        } else {
+            // mov r10d, DWORD PTR [r11 + rdx*4]; xor rax, r10
+            emit_.buffer().emit8(0x45); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x93);
+            emit_.xor_(x64::Reg::RAX, x64::Reg::R10);
+        }
+        emit_.patch_jump(skip_t);
+        emit_.inc(x64::Reg::RCX);
+        emit_jmp_rel32_to(tail_loop);
+
+        emit_.patch_jump(tail_done);
+        if (auto cb = lookup_bound_reg(crc_sym)) emit_.mov(*cb, x64::Reg::RAX);
+        else emit_.mov_store(x64::Reg::RBP, crc_sym->stack_offset, x64::Reg::RAX);
+        if (auto ib = lookup_bound_reg(i_sym)) emit_.mov(*ib, x64::Reg::RCX);
+        else emit_.mov_store(x64::Reg::RBP, i_sym->stack_offset, x64::Reg::RCX);
+        emit_.patch_jump(all_done_empty);
+        return true;
+    }
+
     [[nodiscard]] bool generate_while(const ast::WhileStmt& while_stmt, bool allow_null_hoist = true) {
         if (try_generate_while_byte_match_scan(while_stmt)) {
             return true;
@@ -11803,6 +12310,12 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return true;
         }
         if (try_generate_while_self_byte_copy(while_stmt)) {
+            return true;
+        }
+        if (try_generate_while_const_fill(while_stmt)) {
+            return true;
+        }
+        if (try_generate_while_crc_table_slice8(while_stmt)) {
             return true;
         }
         // loop-entry null-check hoisting (loop versioning) on top-level while loops:
@@ -12905,6 +13418,19 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                         return true;
                     }
+                    // lhs bound, rhs is stack-local ident: single cmp reg, [rbp+disp]
+                    if (bin->rhs->is<ast::IdentExpr>() && current_scope_) {
+                        const auto& rname = bin->rhs->as<ast::IdentExpr>().name;
+                        if (!current_scope_->lookup_inline(rname)) {
+                            if (Symbol* rsym = current_scope_->lookup(rname);
+                                rsym && !rsym->type.is_float() &&
+                                !stack_struct_locals_.contains(rsym) && !lookup_bound_reg(rsym)) {
+                                emit_.cmp_mem(*lhs_bound, x64::Reg::RBP, rsym->stack_offset);
+                                jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
+                                return true;
+                            }
+                        }
+                    }
                     // lhs bound, rhs is something else
                     if (bin->rhs->is<ast::FieldExpr>()) {
                         std::int32_t mem_off = 0;
@@ -12915,6 +13441,131 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                             emit_.cmp_mem(*lhs_bound, mem_base, mem_off);
                             jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                             return true;
+                        }
+                    }
+                }
+
+                // fast path: u8[idx1] == u8[idx2] (or !=) with proven non-null *u8 bases:
+                // movzx eax, [base1+idx1]; cmp al, [base2+idx2]
+                if ((bin->op == ast::BinaryExpr::Op::Eq || bin->op == ast::BinaryExpr::Op::Ne) &&
+                    bin->lhs->is<ast::IndexExpr>() && bin->rhs->is<ast::IndexExpr>() &&
+                    current_scope_ && !reg_is_bound(x64::Reg::R9) && !reg_is_bound(x64::Reg::R11)) {
+                    const auto& lidx = bin->lhs->as<ast::IndexExpr>();
+                    const auto& ridx = bin->rhs->as<ast::IndexExpr>();
+                    auto get_nonnull_u8_base = [&](const ast::Expr& base_e) -> Symbol* {
+                        if (!base_e.is<ast::IdentExpr>()) return nullptr;
+                        const auto& bname = base_e.as<ast::IdentExpr>().name;
+                        if (current_scope_->lookup_inline(bname)) return nullptr;
+                        Symbol* bsym = current_scope_->lookup(bname);
+                        if (!bsym || bsym->is_heap_array ||
+                            stack_struct_locals_.contains(bsym) ||
+                            !non_null_locals_.contains(bsym)) return nullptr;
+                        auto res = canonicalize_type(bsym->type);
+                        const Type& bt = res ? *res : bsym->type;
+                        auto* pt = std::get_if<PointerType>(&bt.kind);
+                        if (!pt || !pt->pointee) return nullptr;
+                        auto er = canonicalize_type(*pt->pointee);
+                        const Type& et = er ? *er : *pt->pointee;
+                        auto* prim = std::get_if<PrimitiveType>(&et.kind);
+                        if (!prim || *prim != PrimitiveType::U8) return nullptr;
+                        return bsym;
+                    };
+                    Symbol* lbase_sym = get_nonnull_u8_base(*lidx.base);
+                    Symbol* rbase_sym = get_nonnull_u8_base(*ridx.base);
+                    if (lbase_sym && rbase_sym) {
+                        auto resolve_idx = [&](const ast::Expr& ie, x64::Reg scratch,
+                                               x64::Reg& out_r, std::int32_t& out_d) -> bool {
+                            out_d = 0;
+                            if (auto rb = try_lookup_bound_for_ident(ie);
+                                rb && *rb != x64::Reg::RSP && *rb != x64::Reg::RAX && *rb != scratch) {
+                                out_r = *rb;
+                                return true;
+                            }
+                            if (auto* ib = std::get_if<ast::BinaryExpr>(&ie.kind)) {
+                                if (ib->op == ast::BinaryExpr::Op::Add) {
+                                    auto r1 = try_lookup_bound_for_ident(*ib->lhs);
+                                    auto r2 = try_lookup_bound_for_ident(*ib->rhs);
+                                    std::int64_t imm = 0;
+                                    if (r1 && r2 && *r1 != x64::Reg::RSP && *r2 != x64::Reg::RSP) {
+                                        emit_.lea_scaled(scratch, *r1, *r2, 1);
+                                        out_r = scratch;
+                                        return true;
+                                    }
+                                    if (r1 && *r1 != x64::Reg::RSP && *r1 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->rhs, imm) && imm >= -128 && imm <= 127) {
+                                        out_r = *r1;
+                                        out_d = static_cast<std::int32_t>(imm);
+                                        return true;
+                                    }
+                                    if (r2 && *r2 != x64::Reg::RSP && *r2 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->lhs, imm) && imm >= -128 && imm <= 127) {
+                                        out_r = *r2;
+                                        out_d = static_cast<std::int32_t>(imm);
+                                        return true;
+                                    }
+                                } else if (ib->op == ast::BinaryExpr::Op::Sub) {
+                                    auto r1 = try_lookup_bound_for_ident(*ib->lhs);
+                                    std::int64_t imm = 0;
+                                    if (r1 && *r1 != x64::Reg::RSP && *r1 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->rhs, imm) && -imm >= -128 && -imm <= 127) {
+                                        out_r = *r1;
+                                        out_d = static_cast<std::int32_t>(-imm);
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        };
+                        // dry-check both indices are resolvable before emitting anything
+                        auto can_resolve_idx = [&](const ast::Expr& ie) -> bool {
+                            if (auto rb = try_lookup_bound_for_ident(ie);
+                                rb && *rb != x64::Reg::RSP && *rb != x64::Reg::RAX && *rb != x64::Reg::R9) {
+                                return true;
+                            }
+                            if (auto* ib = std::get_if<ast::BinaryExpr>(&ie.kind)) {
+                                if (ib->op == ast::BinaryExpr::Op::Add) {
+                                    auto r1 = try_lookup_bound_for_ident(*ib->lhs);
+                                    auto r2 = try_lookup_bound_for_ident(*ib->rhs);
+                                    std::int64_t imm = 0;
+                                    if (r1 && r2 && *r1 != x64::Reg::RSP && *r2 != x64::Reg::RSP) return true;
+                                    if (r1 && *r1 != x64::Reg::RSP && *r1 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->rhs, imm) && imm >= -128 && imm <= 127) return true;
+                                    if (r2 && *r2 != x64::Reg::RSP && *r2 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->lhs, imm) && imm >= -128 && imm <= 127) return true;
+                                } else if (ib->op == ast::BinaryExpr::Op::Sub) {
+                                    auto r1 = try_lookup_bound_for_ident(*ib->lhs);
+                                    std::int64_t imm = 0;
+                                    if (r1 && *r1 != x64::Reg::RSP && *r1 != x64::Reg::RAX &&
+                                        try_get_i64_immediate(*ib->rhs, imm) && -imm >= -128 && -imm <= 127) return true;
+                                }
+                            }
+                            return false;
+                        };
+                        if (can_resolve_idx(*lidx.index) && can_resolve_idx(*ridx.index)) {
+                            x64::Reg lbase_reg = x64::Reg::R11;
+                            if (auto lb = lookup_bound_reg(lbase_sym)) lbase_reg = *lb;
+                            else emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, lbase_sym->stack_offset);
+                            x64::Reg l_ix = x64::Reg::R9;
+                            std::int32_t l_disp = 0;
+                            resolve_idx(*lidx.index, x64::Reg::R9, l_ix, l_disp);
+                            Type u8_t{PrimitiveType::U8};
+                            if (try_emit_load_typed_sib_into_rax(lbase_reg, 1, u8_t, l_ix, l_disp)) {
+                                x64::Reg rbase_reg = x64::Reg::R11;
+                                if (rbase_sym == lbase_sym) {
+                                    rbase_reg = lbase_reg;
+                                } else if (auto rb = lookup_bound_reg(rbase_sym)) {
+                                    rbase_reg = *rb;
+                                } else {
+                                    emit_.mov_load(x64::Reg::R11, x64::Reg::RBP, rbase_sym->stack_offset);
+                                }
+                                x64::Reg r_ix = x64::Reg::R9;
+                                std::int32_t r_disp = 0;
+                                resolve_idx(*ridx.index, x64::Reg::R9, r_ix, r_disp);
+                                if (emit_cmp_al_sib(rbase_reg, r_ix, r_disp)) {
+                                    jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
@@ -15264,6 +15915,83 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return emit_binary_with_rhs_imm(bin.op, rhs_imm);
         }
 
+        // strength-reduce integer / and % by positive constant d >= 2 using Granlund-Montgomery magic multiplier
+        if (!binary_type_is_float() && !need_lhs_to_float && !need_rhs_to_float &&
+            (bin.op == Op::Div || bin.op == Op::Mod) &&
+            try_get_i64_immediate(*bin.rhs, rhs_imm) && rhs_imm >= 2 &&
+            !reg_is_bound(x64::Reg::RCX) && !reg_is_bound(x64::Reg::RDX)) {
+            const std::uint64_t ud = static_cast<std::uint64_t>(rhs_imm);
+            const bool is_pow2 = (ud & (ud - 1)) == 0;
+            if (binary_type_is_unsigned() && is_pow2) {
+                if (!generate_expr(*bin.lhs)) return false;
+                if (bin.op == Op::Div) {
+                    std::uint8_t sh = static_cast<std::uint8_t>(__builtin_ctzll(ud));
+                    emit_.shr_imm(x64::Reg::RAX, sh);
+                } else if (ud - 1 <= 0x7FFFFFFFULL) {
+                    emit_.and_imm(x64::Reg::RAX, static_cast<std::int32_t>(ud - 1));
+                } else {
+                    emit_.mov_imm64(x64::Reg::RDX, ud - 1);
+                    emit_.and_(x64::Reg::RAX, x64::Reg::RDX);
+                }
+                return true;
+            }
+            if (!binary_type_is_unsigned() && !is_pow2 && rhs_imm >= 3) {
+                // Hacker's Delight Fig. 10-1 signed 64-bit magic multiplier
+                constexpr std::uint64_t kTwo63 = 1ULL << 63;
+                const std::uint64_t anc = kTwo63 - 1ULL - (kTwo63 % ud);
+                int p = 63;
+                std::uint64_t q1 = kTwo63 / anc;
+                std::uint64_t r1 = kTwo63 - q1 * anc;
+                std::uint64_t q2 = kTwo63 / ud;
+                std::uint64_t r2 = kTwo63 - q2 * ud;
+                while (true) {
+                    p++;
+                    q1 *= 2;
+                    r1 *= 2;
+                    if (r1 >= anc) { q1++; r1 -= anc; }
+                    q2 *= 2;
+                    r2 *= 2;
+                    if (r2 >= ud) { q2++; r2 -= ud; }
+                    std::uint64_t delta = ud - r2;
+                    if (!(q1 < delta || (q1 == delta && r1 == 0))) break;
+                }
+                std::uint64_t magic = q2 + 1;
+                std::uint8_t shift = static_cast<std::uint8_t>(p - 64);
+                bool add_needed = (magic >= kTwo63);
+
+                if (!generate_expr(*bin.lhs)) return false;
+                emit_.mov(x64::Reg::RCX, x64::Reg::RAX);          // save n in rcx
+                emit_.mov_imm64(x64::Reg::RDX, magic);
+                // imul rdx (48 F7 EA): rdx:rax = signed(rax * rdx)
+                emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xEA);
+                if (add_needed) {
+                    emit_.add(x64::Reg::RDX, x64::Reg::RCX);
+                }
+                if (shift > 0) {
+                    emit_.sar_imm(x64::Reg::RDX, shift);
+                }
+                emit_.mov(x64::Reg::RAX, x64::Reg::RCX);
+                emit_.sar_imm(x64::Reg::RAX, 63);
+                emit_.sub(x64::Reg::RDX, x64::Reg::RAX);          // rdx = q = n / d
+                if (bin.op == Op::Div) {
+                    emit_.mov(x64::Reg::RAX, x64::Reg::RDX);
+                } else {
+                    // rem = n - q * d
+                    if (rhs_imm <= 0x7FFFFFFFLL) {
+                        // imul rax, rdx, imm32 (48 69 C2 <imm32>)
+                        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x69); emit_.buffer().emit8(0xC2);
+                        emit_.buffer().emit32(static_cast<std::uint32_t>(static_cast<std::int32_t>(rhs_imm)));
+                    } else {
+                        emit_.mov_imm64(x64::Reg::RAX, ud);
+                        emit_.imul(x64::Reg::RAX, x64::Reg::RDX);
+                    }
+                    emit_.sub(x64::Reg::RCX, x64::Reg::RAX);
+                    emit_.mov(x64::Reg::RAX, x64::Reg::RCX);
+                }
+                return true;
+            }
+        }
+
         if (!binary_type_is_float() &&
             (bin.op == Op::Add || bin.op == Op::Mul ||
              bin.op == Op::BitAnd || bin.op == Op::BitOr || bin.op == Op::BitXor)) {
@@ -15499,8 +16227,34 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return false;
         }
 
-        // Right side -> RAX
-        if (!generate_expr(*bin.rhs)) return false;
+        // Right side -> RAX (skip redundant narrow integer cast when storing into narrow typed index)
+        const ast::Expr* rhs_eval = bin.rhs.get();
+        if (bin.lhs->is<ast::IndexExpr>() && bin.rhs->is<ast::CastExpr>()) {
+            const auto& idx_lhs = bin.lhs->as<ast::IndexExpr>();
+            const auto& cast_rhs = bin.rhs->as<ast::CastExpr>();
+            auto bt = infer_expr_type(*idx_lhs.base);
+            auto inner_t = infer_expr_type(*cast_rhs.expr);
+            if (bt && inner_t && !inner_t->is_float() && inner_t->is_integer()) {
+                auto bres = canonicalize_type(*bt);
+                const Type& fbt = bres ? *bres : *bt;
+                std::optional<Type> et;
+                if (auto* ptr = std::get_if<PointerType>(&fbt.kind)) et = ptr->pointee->clone();
+                else if (auto* arr = std::get_if<ArrayType>(&fbt.kind)) et = arr->element->clone();
+                if (et) {
+                    auto eres = canonicalize_type(*et);
+                    const Type& fet = eres ? *eres : *et;
+                    std::uint8_t estride = typed_element_stride(fet);
+                    auto cres = canonicalize_type(cast_rhs.target_type);
+                    const Type& fct = cres ? *cres : cast_rhs.target_type;
+                    if ((estride == 1 || estride == 2 || estride == 4) &&
+                        fet.is_integer() && fct.is_integer() &&
+                        typed_element_stride(fct) >= estride) {
+                        rhs_eval = cast_rhs.expr.get();
+                    }
+                }
+            }
+        }
+        if (!generate_expr(*rhs_eval)) return false;
 
         // handle field assignment (e.g., player.health = 100 or outer.inner.x = 42)
         if (bin.lhs->is<ast::FieldExpr>()) {
