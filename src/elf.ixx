@@ -90,23 +90,23 @@ class ElfImageGenerator {
 public:
     static constexpr std::uint64_t IMAGE_BASE = 0x400000ULL;
     static constexpr std::size_t PAGE_ALIGN = 0x1000;
-    static constexpr std::size_t TEXT_RVA = 0x1000;
+    static constexpr std::size_t TEXT_RVA = 0x180;
 
-    // startup routine slots match startup_layout::exe_* so codegen stays uniform
-    static constexpr std::size_t ENTRY_SIZE = startup_layout::EXE_ENTRY_SIZE;
-    static constexpr std::size_t PRINT_OFFSET = startup_layout::EXE_PRINT_OFFSET;
-    static constexpr std::size_t PRINT_SIZE = startup_layout::PRINT_SIZE;
-    static constexpr std::size_t SET_TITLE_OFFSET = startup_layout::EXE_SET_TITLE_OFFSET;
-    static constexpr std::size_t SET_TITLE_SIZE = startup_layout::SET_TITLE_SIZE;
-    static constexpr std::size_t ALLOC_CONSOLE_OFFSET = startup_layout::EXE_ALLOC_CONSOLE_OFFSET;
-    static constexpr std::size_t ALLOC_CONSOLE_SIZE = startup_layout::ALLOC_CONSOLE_SIZE;
-    static constexpr std::size_t PRINT_HEX_OFFSET = startup_layout::EXE_PRINT_HEX_OFFSET;
-    static constexpr std::size_t PRINT_HEX_SIZE = startup_layout::PRINT_HEX_SIZE;
-    static constexpr std::size_t CRASH_HANDLER_OFFSET = startup_layout::EXE_CRASH_HANDLER_OFFSET;
+    // startup routine slots match startup_layout::ELF_*
+    static constexpr std::size_t ENTRY_SIZE = startup_layout::ELF_ENTRY_SIZE;
+    static constexpr std::size_t PRINT_OFFSET = startup_layout::ELF_PRINT_OFFSET;
+    static constexpr std::size_t PRINT_SIZE = startup_layout::ELF_PRINT_SIZE;
+    static constexpr std::size_t SET_TITLE_OFFSET = startup_layout::ELF_SET_TITLE_OFFSET;
+    static constexpr std::size_t SET_TITLE_SIZE = startup_layout::ELF_SET_TITLE_SIZE;
+    static constexpr std::size_t ALLOC_CONSOLE_OFFSET = startup_layout::ELF_ALLOC_CONSOLE_OFFSET;
+    static constexpr std::size_t ALLOC_CONSOLE_SIZE = startup_layout::ELF_ALLOC_CONSOLE_SIZE;
+    static constexpr std::size_t PRINT_HEX_OFFSET = startup_layout::ELF_PRINT_HEX_OFFSET;
+    static constexpr std::size_t PRINT_HEX_SIZE = startup_layout::ELF_PRINT_HEX_SIZE;
+    static constexpr std::size_t CRASH_HANDLER_OFFSET = startup_layout::ELF_CRASH_HANDLER_OFFSET;
 
     static constexpr std::size_t CRASH_HANDLER_SIZE_DEBUG = 0x1000;
-    static constexpr std::size_t CRASH_HANDLER_SIZE_RELEASE = 0x100;
-    static constexpr std::size_t RT_SHIMS_SIZE = 0xE00;
+    static constexpr std::size_t CRASH_HANDLER_SIZE_RELEASE = 0x10;
+    static constexpr std::size_t RT_SHIMS_SIZE = 0xAA0;
 
     // .data layout:
     // [0x000..0x0ff] 32 x 8-byte function pointers (linux runtime shims)
@@ -116,7 +116,7 @@ public:
     static constexpr std::size_t IAT_TABLE_SIZE = iat_idx::Count * 8;
     static constexpr std::size_t HEAP_STATE_OFFSET = 0x100;
     static constexpr std::size_t CRASH_STATE_OFFSET = 0x1A0;
-    static constexpr std::size_t DATA_BASE_SIZE = 0x200;
+    static constexpr std::size_t DATA_BASE_SIZE = 0x1B0;
 
     struct Layout {
         std::size_t crash_handler_size;
@@ -147,12 +147,13 @@ public:
         if (estimated_text_size > static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())) {
             throw std::overflow_error("ELF startup + user code exceeds rel32-safe range");
         }
-        std::size_t text_pages = (estimated_text_size + PAGE_ALIGN - 1) / PAGE_ALIGN;
-        std::size_t data_rva = TEXT_RVA + text_pages * PAGE_ALIGN;
+        std::size_t data_file_off = align_up(TEXT_RVA + estimated_text_size, 16);
+        // keep (data_file_off % PAGE_ALIGN) == (data_rva % PAGE_ALIGN) on a separate RW page
+        std::size_t data_rva = data_file_off + PAGE_ALIGN;
 
         const std::size_t src_size = has_debug ? cfg.debug_source.size() + 1 : 0;
         const std::size_t srcmap_size = has_linemap ? (cfg.line_map.size() * 8 + 4) : 0;
-        std::size_t src_rva = has_debug ? (data_rva + PAGE_ALIGN) : 0;
+        std::size_t src_rva = has_debug ? align_up(data_rva + PAGE_ALIGN, PAGE_ALIGN) : 0;
         std::size_t srcmap_rva = has_linemap ? (src_rva + align_up(src_size, PAGE_ALIGN)) : 0;
 
         // patch iat fixups in user_code to point into .data[iat_offset]
@@ -184,10 +185,8 @@ public:
             shim_addrs
         );
 
-        std::size_t text_file_sz = align_up(text.size(), PAGE_ALIGN);
-        // re-verify text did not grow beyond planned page count
-        if (text_file_sz > text_pages * PAGE_ALIGN) {
-            throw std::overflow_error("ELF .text exceeded planned page allocation");
+        if (TEXT_RVA + text.size() > data_file_off) {
+            throw std::overflow_error("ELF .text exceeded planned offset");
         }
 
         // build .data (32 x 8-byte shim pointer table + zeroed runtime state)
@@ -196,26 +195,24 @@ public:
             std::uint64_t addr = shim_addrs[i];
             std::memcpy(data.data() + i * 8, &addr, 8);
         }
-        std::size_t data_file_sz = align_up(data.size(), PAGE_ALIGN);
+        std::size_t src_file_off = has_debug ? align_up(data_file_off + data.size(), PAGE_ALIGN) : 0;
         std::size_t src_file_sz = has_debug ? align_up(src_size, PAGE_ALIGN) : 0;
+        std::size_t srcmap_file_off = has_linemap ? (src_file_off + src_file_sz) : 0;
         std::size_t srcmap_file_sz = has_linemap ? align_up(srcmap_size, PAGE_ALIGN) : 0;
 
-        // program headers: .text, .data, optional .src, optional .srcmap
+        // program headers: ehdr+phdrs+.text in first PT_LOAD at offset 0, then .data, optional .src/.srcmap
         std::vector<Elf64_Phdr> phdrs;
-        std::size_t text_file_off = PAGE_ALIGN;
-        std::size_t data_file_off = text_file_off + text_file_sz;
-        std::size_t src_file_off = data_file_off + data_file_sz;
-        std::size_t srcmap_file_off = src_file_off + src_file_sz;
+        std::size_t text_file_off = TEXT_RVA;
 
         {
             Elf64_Phdr ph{};
             ph.p_type = PT_LOAD;
             ph.p_flags = PF_R | PF_X | (cfg.writable_text ? PF_W : 0);
-            ph.p_offset = text_file_off;
-            ph.p_vaddr = IMAGE_BASE + TEXT_RVA;
-            ph.p_paddr = ph.p_vaddr;
-            ph.p_filesz = text.size();
-            ph.p_memsz = text.size();
+            ph.p_offset = 0;
+            ph.p_vaddr = IMAGE_BASE;
+            ph.p_paddr = IMAGE_BASE;
+            ph.p_filesz = TEXT_RVA + text.size();
+            ph.p_memsz = TEXT_RVA + text.size();
             ph.p_align = PAGE_ALIGN;
             phdrs.push_back(ph);
         }
@@ -280,7 +277,8 @@ public:
         ehdr.e_shstrndx = 0;
 
         std::vector<std::uint8_t> elf;
-        elf.reserve(srcmap_file_off + srcmap_file_sz);
+        elf.reserve(has_linemap ? (srcmap_file_off + srcmap_file_sz)
+                    : (has_debug ? (src_file_off + src_file_sz) : (data_file_off + data.size())));
         append(elf, ehdr);
         for (const auto& ph : phdrs) {
             append(elf, ph);
@@ -289,9 +287,9 @@ public:
         elf.insert(elf.end(), text.begin(), text.end());
         pad_to(elf, data_file_off);
         elf.insert(elf.end(), data.begin(), data.end());
-        pad_to(elf, data_file_off + data_file_sz);
 
         if (has_debug) {
+            pad_to(elf, src_file_off);
             for (char c : cfg.debug_source) {
                 elf.push_back(static_cast<std::uint8_t>(c));
             }

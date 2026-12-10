@@ -234,7 +234,20 @@ public:
     // mov r/m64, imm32 sign-extended (C7 /0 + REX.W), NOT a 32-bit operand:
     // the immediate is signed so 0x80000000 lands as 0xffffffff80000000.
     // callers must pass values that fit signed32, use mov_imm64 for the rest
+    void mov_u32(Reg dst, std::uint32_t imm) {
+        auto r = static_cast<std::uint8_t>(dst);
+        if (r >= 8) {
+            buf_.emit8(0x41);
+        }
+        buf_.emit8(static_cast<std::uint8_t>(0xB8 + (r & 7)));
+        buf_.emit32(imm);
+    }
+
     void mov_imm32(Reg dst, std::int32_t imm) {
+        if (imm >= 0) {
+            mov_u32(dst, static_cast<std::uint32_t>(imm));
+            return;
+        }
         buf_.emit8(rex(true, Reg::RAX, dst));
         buf_.emit8(0xC7);
         buf_.emit8(modrm(0b11, Reg::RAX, dst));
@@ -720,7 +733,12 @@ public:
             return;
         }
         
-        // fits in imm32 → use mov_imm32 (7 bytes vs 10)
+        // fits in u32 → 5-byte mov r32, imm32 (zero-extends to 64-bit)
+        if (imm > 0 && static_cast<std::uint64_t>(imm) <= 0xFFFFFFFFULL) {
+            mov_u32(dst, static_cast<std::uint32_t>(imm));
+            return;
+        }
+        // fits in signed imm32 → use mov_imm32 (7 bytes vs 10)
         if (imm >= (std::numeric_limits<std::int32_t>::min)() && 
             imm <= (std::numeric_limits<std::int32_t>::max)()) {
             mov_imm32(dst, static_cast<std::int32_t>(imm));

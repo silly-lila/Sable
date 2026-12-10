@@ -243,6 +243,18 @@ namespace startup_layout {
     constexpr std::size_t EXE_PRINT_HEX_OFFSET = EXE_ALLOC_CONSOLE_OFFSET + ALLOC_CONSOLE_SIZE;
     constexpr std::size_t EXE_CRASH_HANDLER_OFFSET = EXE_PRINT_HEX_OFFSET + PRINT_HEX_SIZE;
 
+    // Linux ELF compact startup offsets (tightly fitted to Linux syscall stubs)
+    constexpr std::size_t ELF_ENTRY_SIZE = 0x20;
+    constexpr std::size_t ELF_PRINT_SIZE = 0x30;
+    constexpr std::size_t ELF_SET_TITLE_SIZE = 0x10;
+    constexpr std::size_t ELF_ALLOC_CONSOLE_SIZE = 0x10;
+    constexpr std::size_t ELF_PRINT_HEX_SIZE = 0x50;
+    constexpr std::size_t ELF_PRINT_OFFSET = ELF_ENTRY_SIZE;
+    constexpr std::size_t ELF_SET_TITLE_OFFSET = ELF_PRINT_OFFSET + ELF_PRINT_SIZE;
+    constexpr std::size_t ELF_ALLOC_CONSOLE_OFFSET = ELF_SET_TITLE_OFFSET + ELF_SET_TITLE_SIZE;
+    constexpr std::size_t ELF_PRINT_HEX_OFFSET = ELF_ALLOC_CONSOLE_OFFSET + ELF_ALLOC_CONSOLE_SIZE;
+    constexpr std::size_t ELF_CRASH_HANDLER_OFFSET = ELF_PRINT_HEX_OFFSET + ELF_PRINT_HEX_SIZE;
+
     // UEFI & BIOS freestanding offsets
     constexpr std::size_t UEFI_ENTRY_SIZE = 0x100;
     constexpr std::size_t UEFI_PRINT_SIZE = 0x120;
