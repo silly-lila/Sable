@@ -2928,10 +2928,15 @@ private:
             // a leading '*' on a new line followed by an assignment target (e.g. `*p = 42`)
             // starts a new statement rather than continuing multiplication from the previous line.
             if (current().kind == TokenKind::Star &&
-                current().loc.line > previous().loc.line &&
-                pos_ + 2 < tokens_.size()) {
-                if (auto next_op = get_binary_op(tokens_[pos_ + 2].kind); next_op && next_op->second == 0) {
-                    break;
+                current().loc.line > previous().loc.line) {
+                std::size_t scan = pos_;
+                while (scan < tokens_.size() && tokens_[scan].kind == TokenKind::Star) {
+                    ++scan;
+                }
+                if (scan + 1 < tokens_.size()) {
+                    if (auto next_op = get_binary_op(tokens_[scan + 1].kind); next_op && next_op->second == 0) {
+                        break;
+                    }
                 }
             }
             auto [op, prec] = *result;
@@ -3120,7 +3125,9 @@ private:
                     expr = std::move(cast);
                 }
             }
-            else if (match(TokenKind::PlusPlus)) {
+            else if (current().kind == TokenKind::PlusPlus &&
+                     current().loc.line == previous().loc.line) {
+                advance();
                 auto inc = std::make_unique<ast::Expr>();
                 inc->kind = ast::UnaryExpr{
                     .op = ast::UnaryExpr::Op::PostInc,
@@ -3128,7 +3135,9 @@ private:
                 };
                 expr = std::move(inc);
             }
-            else if (match(TokenKind::MinusMinus)) {
+            else if (current().kind == TokenKind::MinusMinus &&
+                     current().loc.line == previous().loc.line) {
+                advance();
                 auto dec = std::make_unique<ast::Expr>();
                 dec->kind = ast::UnaryExpr{
                     .op = ast::UnaryExpr::Op::PostDec,

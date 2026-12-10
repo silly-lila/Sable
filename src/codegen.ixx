@@ -6422,6 +6422,14 @@ private:
                             }
                         }
                     }
+                    if (auto base_t = infer_expr_type(*field.base)) {
+                        if (auto sn = get_struct_name(*base_t)) {
+                            std::string mangled = *sn + "_" + field.field;
+                            if (auto it = functions_.find(mangled); it != functions_.end()) {
+                                return it->second.return_type.clone();
+                            }
+                        }
+                    }
                     auto owner_type = resolve_field_type(field);
                     if (owner_type) {
                         std::string mangled = *owner_type + "_" + field.field;
@@ -17035,32 +17043,116 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     [[nodiscard]] bool generate_compound_assign(const ast::BinaryExpr& bin) {
         using Op = ast::BinaryExpr::Op;
         
-        // handle field compound assign: player.health += 10
+        // handle field compound assign: player.health += 10, gs.v += 5, o.inn.x += 7
         if (bin.lhs->is<ast::FieldExpr>()) {
             const auto& field = bin.lhs->as<ast::FieldExpr>();
-            if (!field.base->is<ast::IdentExpr>()) {
-                error("unsupported assignment form: compound assignment on chained fields is not supported yet");
-                return false;
-            }
-            
-            const std::string& var_name = field.base->as<ast::IdentExpr>().name;
-            Symbol* sym = current_scope_->lookup(var_name);
-            if (!sym) {
-                error_undefined_name("variable", var_name, collect_value_name_candidates());
-                return false;
-            }
-            if (!allows_interior_mutation(*sym)) {
-                error(describe_field_mutation_target(var_name));
-                return false;
-            }
-            
+            bool is_local_ident_base = false;
+            Symbol* sym = nullptr;
             std::string struct_name;
-            auto sn = get_struct_name(sym->type);
-            if (!sn) {
-                error(std::format("variable '{}' is not a struct type", var_name));
-                return false;
+            if (field.base->is<ast::IdentExpr>()) {
+                const std::string& var_name = field.base->as<ast::IdentExpr>().name;
+                sym = current_scope_->lookup(var_name);
+                if (sym) {
+                    if (!allows_interior_mutation(*sym)) {
+                        error(describe_field_mutation_target(var_name));
+                        return false;
+                    }
+                    auto sn = get_struct_name(sym->type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                    is_local_ident_base = true;
+                } else if (auto git = globals_.find(var_name); git != globals_.end()) {
+                    bool is_ptr_global = std::holds_alternative<PointerType>(git->second.type.kind);
+                    if (!git->second.is_mut && !is_ptr_global) {
+                        error(describe_field_mutation_target(var_name));
+                        return false;
+                    }
+                    auto sn = get_struct_name(git->second.type);
+                    if (!sn) {
+                        error(std::format("variable '{}' is not a struct type", var_name));
+                        return false;
+                    }
+                    struct_name = *sn;
+                } else {
+                    error_undefined_name("variable", var_name, collect_value_name_candidates());
+                    return false;
+                }
+            } else {
+                auto base_t = infer_expr_type(*field.base);
+                auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
+                if (!sn) {
+                    error("unsupported assignment form: cannot resolve base struct for field compound assignment");
+                    return false;
+                }
+                struct_name = *sn;
             }
-            struct_name = *sn;
+            if (!is_local_ident_base) {
+                auto struct_it = structs_.find(struct_name);
+                if (struct_it == structs_.end()) {
+                    error_unknown_type("struct type", struct_name);
+                    return false;
+                }
+                auto offset_opt = struct_it->second.get_field_offset(field.field);
+                auto field_type = lookup_struct_field_type(struct_name, field.field);
+                if (!offset_opt || !field_type) {
+                    error(std::format("struct '{}' has no field '{}'", struct_name, field.field));
+                    return false;
+                }
+                std::int32_t foff = 0;
+                if (!checked_field_displacement(struct_it->first, field.field, *offset_opt, foff)) return false;
+                if (!generate_expr(*field.base)) return false;
+                emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+                std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+                std::size_t done = emit_.jmp_rel32_placeholder();
+                emit_.patch_jump(non_null);
+                if (foff != 0) emit_.add_smart(x64::Reg::RAX, foff);
+                emit_.push(x64::Reg::RAX); // [rsp] = field addr
+                if (!generate_expr(*bin.rhs)) {
+                    emit_.add_smart(x64::Reg::RSP, 8);
+                    return false;
+                }
+                if (field_type->is_float()) {
+                    if (!emit_coerce_rax_to_type(*field_type, bin.rhs.get())) {
+                        emit_.add_smart(x64::Reg::RSP, 8);
+                        return false;
+                    }
+                }
+                emit_.push(x64::Reg::RAX); // [rsp] = rhs, [rsp+8] = field addr
+                emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8);
+                if (!emit_load_typed_from_address_in_rax(*field_type)) {
+                    emit_.add_smart(x64::Reg::RSP, 16);
+                    return false;
+                }
+                auto rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX});
+                if (!rhs_reg) {
+                    emit_.add_smart(x64::Reg::RSP, 16);
+                    error("no scratch register available for field compound assignment");
+                    return false;
+                }
+                emit_.pop(*rhs_reg);
+                if (!emit_compound_op_rax(bin.op, *rhs_reg, *field_type)) {
+                    emit_.add_smart(x64::Reg::RSP, 8);
+                    return false;
+                }
+                if (!field_type->is_float()) emit_truncate_or_extend_rax(*field_type);
+                bool save_rcx = reg_is_bound(x64::Reg::RCX);
+                if (save_rcx) {
+                    emit_.push(x64::Reg::RCX);
+                    emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 8);
+                } else {
+                    emit_.pop(x64::Reg::RCX);
+                }
+                bool ok = emit_store_typed_to_address_in_rcx(*field_type);
+                if (save_rcx) {
+                    emit_.pop(x64::Reg::RCX);
+                    emit_.add_smart(x64::Reg::RSP, 8);
+                }
+                emit_.patch_jump(done);
+                return ok;
+            }
             
             auto struct_it = structs_.find(struct_name);
             if (struct_it == structs_.end()) {
@@ -17294,6 +17386,74 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
             bool ok = elem_type
                 ? emit_store_typed_to_address_in_rcx(*elem_type)
+                : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
+            if (save_rcx) {
+                emit_.pop(x64::Reg::RCX);
+                emit_.add_smart(x64::Reg::RSP, 8);
+            }
+            emit_.patch_jump(done);
+            return ok;
+        }
+
+        // handle pointer dereference compound assign (*p += v)
+        if (bin.lhs->is<ast::UnaryExpr>() && bin.lhs->as<ast::UnaryExpr>().op == ast::UnaryExpr::Op::Deref) {
+            const auto& deref = bin.lhs->as<ast::UnaryExpr>();
+            std::optional<Type> pointee_type;
+            if (auto ptr_t = infer_expr_type(*deref.operand)) {
+                auto resolved = canonicalize_type(*ptr_t);
+                const Type& fptr = resolved ? *resolved : *ptr_t;
+                if (auto* pt = std::get_if<PointerType>(&fptr.kind)) {
+                    pointee_type = pt->pointee->clone();
+                }
+            }
+            Type op_type = pointee_type ? pointee_type->clone() : Type::make_primitive(PrimitiveType::I64);
+            if (!generate_expr(*deref.operand)) return false;
+            emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+            std::size_t non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+            std::size_t done = emit_.jmp_rel32_placeholder();
+            emit_.patch_jump(non_null);
+            emit_.push(x64::Reg::RAX); // [rsp] = ptr
+            if (!generate_expr(*bin.rhs)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            if (op_type.is_float()) {
+                if (!emit_coerce_rax_to_type(op_type, bin.rhs.get())) {
+                    emit_.add_smart(x64::Reg::RSP, 8);
+                    return false;
+                }
+            }
+            emit_.push(x64::Reg::RAX); // [rsp] = rhs, [rsp+8] = ptr
+            emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, 8);
+            if (pointee_type) {
+                if (!emit_load_typed_from_address_in_rax(*pointee_type)) {
+                    emit_.add_smart(x64::Reg::RSP, 16);
+                    return false;
+                }
+            } else {
+                emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, 0);
+            }
+            auto rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX});
+            if (!rhs_reg) {
+                emit_.add_smart(x64::Reg::RSP, 16);
+                error("no scratch register available for deref compound assignment");
+                return false;
+            }
+            emit_.pop(*rhs_reg);
+            if (!emit_compound_op_rax(bin.op, *rhs_reg, op_type)) {
+                emit_.add_smart(x64::Reg::RSP, 8);
+                return false;
+            }
+            if (!op_type.is_float()) emit_truncate_or_extend_rax(op_type);
+            bool save_rcx = reg_is_bound(x64::Reg::RCX);
+            if (save_rcx) {
+                emit_.push(x64::Reg::RCX);
+                emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, 8);
+            } else {
+                emit_.pop(x64::Reg::RCX);
+            }
+            bool ok = pointee_type
+                ? emit_store_typed_to_address_in_rcx(*pointee_type)
                 : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
             if (save_rcx) {
                 emit_.pop(x64::Reg::RCX);
@@ -17549,6 +17709,28 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         emit_.imul_imm(x64::Reg::RAX, x64::Reg::RAX, static_cast<std::int32_t>(elem_size));
                         emit_.add(x64::Reg::RAX, x64::Reg::R11);
                     }
+                } else if (un.operand->is<ast::FieldExpr>()) {
+                    const auto& field = un.operand->as<ast::FieldExpr>();
+                    auto base_t = infer_expr_type(*field.base);
+                    auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
+                    if (!sn) {
+                        error("cannot take address of field on non-struct expression");
+                        return false;
+                    }
+                    auto struct_it = structs_.find(*sn);
+                    if (struct_it == structs_.end()) {
+                        error_unknown_type("struct type", *sn);
+                        return false;
+                    }
+                    auto offset_opt = struct_it->second.get_field_offset(field.field);
+                    if (!offset_opt) {
+                        error(std::format("struct '{}' has no field '{}'", *sn, field.field));
+                        return false;
+                    }
+                    std::int32_t foff = 0;
+                    if (!checked_field_displacement(struct_it->first, field.field, *offset_opt, foff)) return false;
+                    if (!generate_expr(*field.base)) return false;
+                    if (foff != 0) emit_.add_smart(x64::Reg::RAX, foff);
                 } else {
                     error("cannot take address of this expression");
                     return false;
@@ -17556,100 +17738,183 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 break;
             case Op::PreInc:
             case Op::PreDec:
-                // ++x or --x: increment then return
-                if (un.operand->is<ast::IdentExpr>()) {
-                    const auto& ident = un.operand->as<ast::IdentExpr>();
-                    Symbol* sym = current_scope_->lookup(ident.name);
-                    if (!sym) {
-                        error_undefined_name("variable", ident.name, collect_value_name_candidates());
-                        return false;
-                    }
-                    if (!sym->is_mut) {
-                        error(describe_rebinding_target("variable", ident.name));
-                        return false;
-                    }
-                    auto bound = lookup_bound_reg(sym);
-                    if (bound) {
-                        emit_.mov(x64::Reg::RAX, *bound);
-                    } else {
-                        emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
-                    }
-                    if (sym->type.is_float()) {
-                        x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
-                        bool save_one = reg_is_bound(one_reg);
-                        if (save_one) emit_.push(one_reg);
-                        emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL); // 1.0
-                        emit_sse_scalar_double_op(x64::Reg::RAX, one_reg, un.op == Op::PreInc ? 0x58 : 0x5C);
-                        if (save_one) emit_.pop(one_reg);
-                    } else {
-                        emit_.add_smart(x64::Reg::RAX, un.op == Op::PreInc ? 1 : -1);
-                        emit_truncate_or_extend_rax(sym->type);
-                    }
-                    if (bound) {
-                        emit_.mov(*bound, x64::Reg::RAX);
-                        if (!should_elide_bound_stack_slot(sym)) {
-                            emit_.mov_store(x64::Reg::RBP, sym->stack_offset, x64::Reg::RAX);
-                        }
-                    } else {
-                        emit_.mov_store(x64::Reg::RBP, sym->stack_offset, x64::Reg::RAX);
-                    }
-                } else {
-                    error("increment/decrement requires a variable");
-                    return false;
-                }
-                break;
             case Op::PostInc:
-            case Op::PostDec:
-                // x++ or x--: return then increment
+            case Op::PostDec: {
+                bool is_pre = (un.op == Op::PreInc || un.op == Op::PreDec);
+                bool is_inc = (un.op == Op::PreInc || un.op == Op::PostInc);
                 if (un.operand->is<ast::IdentExpr>()) {
                     const auto& ident = un.operand->as<ast::IdentExpr>();
                     Symbol* sym = current_scope_->lookup(ident.name);
-                    if (!sym) {
-                        error_undefined_name("variable", ident.name, collect_value_name_candidates());
-                        return false;
-                    }
-                    if (!sym->is_mut) {
-                        error(describe_rebinding_target("variable", ident.name));
-                        return false;
-                    }
-                    auto bound = lookup_bound_reg(sym);
-                    // Load current value (this is what we return)
-                    if (bound) {
-                        emit_.mov(x64::Reg::RAX, *bound);
-                    } else {
-                        emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
-                    }
-                    x64::Reg tmp_reg = (bound && *bound == x64::Reg::RCX)
-                        ? x64::Reg::RCX
-                        : pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::RCX);
-                    // Save to temp register
-                    emit_.mov(tmp_reg, x64::Reg::RAX);
-                    // Increment/decrement
-                    if (sym->type.is_float()) {
-                        x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX, tmp_reg}).value_or(x64::Reg::R10);
-                        emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL); // 1.0
-                        emit_sse_scalar_double_op(tmp_reg, one_reg, un.op == Op::PostInc ? 0x58 : 0x5C);
-                    } else {
-                        emit_.add_smart(tmp_reg, un.op == Op::PostInc ? 1 : -1);
-                        if (!emit_coerce_reg_to_type(tmp_reg, sym->type)) {
+                    if (sym) {
+                        if (!sym->is_mut) {
+                            error(describe_rebinding_target("variable", ident.name));
                             return false;
                         }
-                    }
-                    // Store incremented value
-                    if (bound) {
-                        emit_.mov(*bound, tmp_reg);
-                        if (!should_elide_bound_stack_slot(sym)) {
-                            emit_.mov_store(x64::Reg::RBP, sym->stack_offset, tmp_reg);
+                        auto bound = lookup_bound_reg(sym);
+                        if (bound) emit_.mov(x64::Reg::RAX, *bound);
+                        else emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, sym->stack_offset);
+                        if (is_pre) {
+                            if (sym->type.is_float()) {
+                                x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                                bool save_one = reg_is_bound(one_reg);
+                                if (save_one) emit_.push(one_reg);
+                                emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL);
+                                emit_sse_scalar_double_op(x64::Reg::RAX, one_reg, is_inc ? 0x58 : 0x5C);
+                                if (save_one) emit_.pop(one_reg);
+                            } else {
+                                emit_.add_smart(x64::Reg::RAX, is_inc ? 1 : -1);
+                                emit_truncate_or_extend_rax(sym->type);
+                            }
+                            if (bound) {
+                                emit_.mov(*bound, x64::Reg::RAX);
+                                if (!should_elide_bound_stack_slot(sym)) {
+                                    emit_.mov_store(x64::Reg::RBP, sym->stack_offset, x64::Reg::RAX);
+                                }
+                            } else {
+                                emit_.mov_store(x64::Reg::RBP, sym->stack_offset, x64::Reg::RAX);
+                            }
+                        } else {
+                            x64::Reg tmp_reg = (bound && *bound == x64::Reg::RCX)
+                                ? x64::Reg::RCX
+                                : pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::RCX);
+                            emit_.mov(tmp_reg, x64::Reg::RAX);
+                            if (sym->type.is_float()) {
+                                x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX, tmp_reg}).value_or(x64::Reg::R10);
+                                emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL);
+                                emit_sse_scalar_double_op(tmp_reg, one_reg, is_inc ? 0x58 : 0x5C);
+                            } else {
+                                emit_.add_smart(tmp_reg, is_inc ? 1 : -1);
+                                if (!emit_coerce_reg_to_type(tmp_reg, sym->type)) return false;
+                            }
+                            if (bound) {
+                                emit_.mov(*bound, tmp_reg);
+                                if (!should_elide_bound_stack_slot(sym)) {
+                                    emit_.mov_store(x64::Reg::RBP, sym->stack_offset, tmp_reg);
+                                }
+                            } else {
+                                emit_.mov_store(x64::Reg::RBP, sym->stack_offset, tmp_reg);
+                            }
                         }
-                    } else {
-                        emit_.mov_store(x64::Reg::RBP, sym->stack_offset, tmp_reg);
+                        break;
                     }
-                    // RAX still has original value
+                    auto git = globals_.find(ident.name);
+                    if (git == globals_.end()) {
+                        error_undefined_name("variable", ident.name, collect_value_name_candidates());
+                        return false;
+                    }
+                    if (!git->second.is_mut) {
+                        error(describe_rebinding_target("global", ident.name));
+                        return false;
+                    }
+                    if (!has_global_slot_) {
+                        error("global variable storage is unavailable");
+                        return false;
+                    }
+                    std::int32_t goff = 0;
+                    if (!checked_global_offset(ident.name, git->second.offset, goff)) return false;
+                    if (!emit_load_global_base_ptr(x64::Reg::R11)) return false;
+                    if (goff != 0) emit_.add_smart(x64::Reg::R11, goff);
+                    emit_.mov_load(x64::Reg::RAX, x64::Reg::R11, 0);
+                    if (!is_pre) emit_.push(x64::Reg::RAX);
+                    if (git->second.type.is_float()) {
+                        x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::R11}).value_or(x64::Reg::R10);
+                        emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL);
+                        emit_sse_scalar_double_op(x64::Reg::RAX, one_reg, is_inc ? 0x58 : 0x5C);
+                    } else {
+                        emit_.add_smart(x64::Reg::RAX, is_inc ? 1 : -1);
+                        emit_truncate_or_extend_rax(git->second.type);
+                    }
+                    emit_.mov_store(x64::Reg::R11, 0, x64::Reg::RAX);
+                    if (!is_pre) emit_.pop(x64::Reg::RAX);
+                    break;
+                }
+                // field or index lvalue: compute address in RAX, load, inc/dec, store back
+                std::optional<Type> target_type;
+                if (un.operand->is<ast::FieldExpr>()) {
+                    const auto& field = un.operand->as<ast::FieldExpr>();
+                    auto base_t = infer_expr_type(*field.base);
+                    auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
+                    if (!sn) {
+                        error("increment/decrement requires a variable");
+                        return false;
+                    }
+                    auto struct_it = structs_.find(*sn);
+                    if (struct_it == structs_.end()) {
+                        error_unknown_type("struct type", *sn);
+                        return false;
+                    }
+                    auto offset_opt = struct_it->second.get_field_offset(field.field);
+                    target_type = lookup_struct_field_type(*sn, field.field);
+                    if (!offset_opt || !target_type) {
+                        error(std::format("struct '{}' has no field '{}'", *sn, field.field));
+                        return false;
+                    }
+                    std::int32_t foff = 0;
+                    if (!checked_field_displacement(struct_it->first, field.field, *offset_opt, foff)) return false;
+                    if (!generate_expr(*field.base)) return false;
+                    if (foff != 0) emit_.add_smart(x64::Reg::RAX, foff);
+                } else if (un.operand->is<ast::IndexExpr>()) {
+                    const auto& idx = un.operand->as<ast::IndexExpr>();
+                    std::uint8_t stride = 8;
+                    if (auto base_t = infer_expr_type(*idx.base)) {
+                        auto resolved = canonicalize_type(*base_t);
+                        const Type& fbase = resolved ? *resolved : *base_t;
+                        if (auto* ptr = std::get_if<PointerType>(&fbase.kind)) {
+                            target_type = ptr->pointee->clone();
+                            stride = typed_element_stride(*target_type);
+                        } else if (auto* arr = std::get_if<ArrayType>(&fbase.kind)) {
+                            target_type = arr->element->clone();
+                            stride = typed_element_stride(*target_type);
+                        }
+                    }
+                    if (!generate_expr(*idx.base)) return false;
+                    emit_.push(x64::Reg::RAX);
+                    if (!generate_expr(*idx.index)) {
+                        emit_.add_smart(x64::Reg::RSP, 8);
+                        return false;
+                    }
+                    emit_.pop(x64::Reg::R11);
+                    emit_.lea_scaled(x64::Reg::RAX, x64::Reg::R11, x64::Reg::RAX, stride);
                 } else {
                     error("increment/decrement requires a variable");
                     return false;
                 }
+                // RAX = address of target lvalue
+                Type op_type = target_type ? target_type->clone() : Type::make_primitive(PrimitiveType::I64);
+                emit_.push(x64::Reg::RAX); // [rsp] = addr
+                if (target_type) {
+                    if (!emit_load_typed_from_address_in_rax(*target_type)) {
+                        emit_.add_smart(x64::Reg::RSP, 8);
+                        return false;
+                    }
+                } else {
+                    emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, 0);
+                }
+                if (!is_pre) emit_.push(x64::Reg::RAX); // save original value
+                if (op_type.is_float()) {
+                    x64::Reg one_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                    bool save_one = reg_is_bound(one_reg);
+                    if (save_one) emit_.push(one_reg);
+                    emit_.mov_imm64(one_reg, 0x3FF0000000000000ULL);
+                    emit_sse_scalar_double_op(x64::Reg::RAX, one_reg, is_inc ? 0x58 : 0x5C);
+                    if (save_one) emit_.pop(one_reg);
+                } else {
+                    emit_.add_smart(x64::Reg::RAX, is_inc ? 1 : -1);
+                    emit_truncate_or_extend_rax(op_type);
+                }
+                bool save_rcx = reg_is_bound(x64::Reg::RCX);
+                if (save_rcx) emit_.push(x64::Reg::RCX);
+                std::int32_t addr_off = (is_pre ? 0 : 8) + (save_rcx ? 8 : 0);
+                emit_.mov_load(x64::Reg::RCX, x64::Reg::RSP, addr_off);
+                bool ok = target_type
+                    ? emit_store_typed_to_address_in_rcx(*target_type)
+                    : (emit_.mov_store(x64::Reg::RCX, 0, x64::Reg::RAX), true);
+                if (save_rcx) emit_.pop(x64::Reg::RCX);
+                if (!is_pre) emit_.pop(x64::Reg::RAX); // restore original value
+                emit_.add_smart(x64::Reg::RSP, 8);     // drop addr
+                if (!ok) return false;
                 break;
+            }
             default:
                 error("unsupported unary operator");
                 return false;
@@ -18542,6 +18807,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         
         // use same pattern as generate_call: push all args, alloc frame, load from pushed values
         std::size_t nargs = 1 + call.args.size(); // total including self
+        if (nargs != fn_it->second.param_types.size()) {
+            error(std::format("method '{}.{}' expected {} argument(s), got {}",
+                              class_name, method_name,
+                              fn_it->second.param_types.size() > 0 ? fn_it->second.param_types.size() - 1 : 0,
+                              call.args.size()));
+            return false;
+        }
         
         // push self first using the normal value path so bound regs and stack structs work too
         if (!generate_expr(*field.base)) {

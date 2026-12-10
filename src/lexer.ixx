@@ -260,6 +260,7 @@ private:
         bool is_float = false;
         bool is_hex = false;
         bool is_bin = false;
+        bool is_oct = false;
         bool is_f32_suffix = false;
 
         if (peek() == '0') {
@@ -269,6 +270,9 @@ private:
             } else if (peek(1) == 'b' || peek(1) == 'B') {
                 is_bin = true;
                 advance(); advance();
+            } else if (peek(1) == 'o' || peek(1) == 'O') {
+                is_oct = true;
+                advance(); advance();
             }
         }
 
@@ -276,6 +280,8 @@ private:
             while (is_xdigit_char(peek())) advance();
         } else if (is_bin) {
             while (peek() == '0' || peek() == '1') advance();
+        } else if (is_oct) {
+            while (peek() >= '0' && peek() <= '7') advance();
         } else {
             while (is_digit_char(peek())) advance();
             
@@ -347,6 +353,16 @@ private:
             } else {
                 tok.kind = TokenKind::Error;
                 tok.text = "invalid binary literal";
+            }
+        } else if (is_oct) {
+            std::string_view digits = text.substr(2);
+            std::uint64_t uval = 0;
+            auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), uval, 8);
+            if (!digits.empty() && consumed_all(digits.data(), digits.data() + digits.size(), parsed)) {
+                tok.value = static_cast<std::int64_t>(uval);
+            } else {
+                tok.kind = TokenKind::Error;
+                tok.text = "invalid octal literal";
             }
         } else {
             std::uint64_t uval = 0;
