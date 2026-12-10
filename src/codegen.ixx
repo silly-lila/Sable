@@ -722,7 +722,8 @@ private:
     Type current_function_return_type_;
     bool has_current_function_return_type_ = false;
     bool current_function_return_seen_ = false;
-    std::unordered_map<const Symbol*, OwnedLocalState> owned_locals_;    struct InductionBinding {
+    std::unordered_map<const Symbol*, OwnedLocalState> owned_locals_;
+    std::unordered_set<const Symbol*> warned_leaked_locals_;    struct InductionBinding {
         x64::Reg term_reg = x64::Reg::RDX;
         std::int64_t step = 0;
     };
@@ -5328,6 +5329,7 @@ private:
         has_current_function_return_type_ = true;
         current_function_return_seen_ = false;
         owned_locals_.clear();
+        warned_leaked_locals_.clear();
 
         FunctionLeafRegisterPlan leaf_plan;
         bool use_leaf_plan = try_make_function_leaf_register_plan(fn, leaf_plan);
@@ -8950,7 +8952,7 @@ private:
             if (state != OwnedLocalState::Live) {
                 continue;
             }
-            if (returned_sym == sym) {
+            if (returned_sym == sym || !warned_leaked_locals_.insert(sym).second) {
                 continue;
             }
             warn(std::format(
@@ -18423,6 +18425,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         if (call.args.empty()) {
             error("dll_print requires a string argument");
             return false;
+        }
+        if (auto arg_t = infer_expr_type(*call.args[0])) {
+            auto res = canonicalize_type(*arg_t);
+            const Type& ft = res ? *res : *arg_t;
+            if (ft.is_integer() || is_bool_type(ft)) {
+                return generate_dll_builtin_print_dec(call);
+            }
         }
         
         if (!generate_expr(*call.args[0])) return false;
