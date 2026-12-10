@@ -2981,14 +2981,27 @@ private:
             // starts a new statement rather than continuing multiplication from the previous line.
             if (current().kind == TokenKind::Star &&
                 current().loc.line > previous().loc.line) {
+                std::size_t star_line = current().loc.line;
                 std::size_t scan = pos_;
-                while (scan < tokens_.size() && tokens_[scan].kind == TokenKind::Star) {
+                int paren_depth = 0;
+                int bracket_depth = 0;
+                bool has_line_assign = false;
+                while (scan < tokens_.size() && tokens_[scan].loc.line == star_line) {
+                    auto k = tokens_[scan].kind;
+                    if (k == TokenKind::LParen) ++paren_depth;
+                    else if (k == TokenKind::RParen && paren_depth > 0) --paren_depth;
+                    else if (k == TokenKind::LBracket) ++bracket_depth;
+                    else if (k == TokenKind::RBracket && bracket_depth > 0) --bracket_depth;
+                    else if (paren_depth == 0 && bracket_depth == 0) {
+                        if (auto bop = get_binary_op(k); bop && bop->second == 0) {
+                            has_line_assign = true;
+                            break;
+                        }
+                    }
                     ++scan;
                 }
-                if (scan + 1 < tokens_.size()) {
-                    if (auto next_op = get_binary_op(tokens_[scan + 1].kind); next_op && next_op->second == 0) {
-                        break;
-                    }
+                if (has_line_assign) {
+                    break;
                 }
             }
             auto [op, prec] = *result;
@@ -3322,18 +3335,20 @@ private:
         Token var = consume_name("expected loop variable");
         consume(TokenKind::In, "expected 'in'");
         
-        // expect range(start, end)
-        Token range_tok = consume_name("expected 'range'");
-        if (range_tok.text != "range") {
-            error("parallel for requires range(start, end)");
-            return std::nullopt;
+        std::optional<ast::ExprPtr> start;
+        std::optional<ast::ExprPtr> end;
+        if (current().kind == TokenKind::Ident && current().text == "range") {
+            advance();
+            consume(TokenKind::LParen, "expected '(' after 'range'");
+            start = parse_expr();
+            consume(TokenKind::Comma, "expected ',' between range arguments");
+            end = parse_expr();
+            consume(TokenKind::RParen, "expected ')' after range arguments");
+        } else {
+            start = parse_expr();
+            consume(TokenKind::DotDot, "expected '..' in parallel for range");
+            end = parse_expr();
         }
-        
-        consume(TokenKind::LParen, "expected '(' after 'range'");
-        auto start = parse_expr();
-        consume(TokenKind::Comma, "expected ',' between range arguments");
-        auto end = parse_expr();
-        consume(TokenKind::RParen, "expected ')' after range arguments");
 
         auto body = parse_stmt_suite_or_single(
             "parse_parallel_for_body",

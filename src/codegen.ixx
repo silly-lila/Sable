@@ -305,8 +305,46 @@ public:
             add_timing("codegen.import_prep", elapsed_ms(import_prep_start, now()));
         }
 
-        // first pass: collect function signatures, constants, structs, and globals
+        // pre-pass: register class layouts and method return signatures so forward calls can infer return types
         auto first_pass_start = now();
+        for (const auto& decl : mod.decls) {
+            if (decl->is<ast::ClassDecl>()) {
+                const auto& c = decl->as<ast::ClassDecl>();
+                if (!structs_.contains(c.name)) {
+                    StructInfo info;
+                    info.name = c.name;
+                    for (const auto& [fname, ftype] : c.fields) {
+                        auto resolved = canonicalize_type(ftype);
+                        if (!resolved) return false;
+                        info.fields.emplace_back(fname, std::move(*resolved));
+                    }
+                    info.calculate_offsets();
+                    structs_[c.name] = std::move(info);
+                }
+                for (const auto& method : c.methods) {
+                    std::string mangled_name = c.name + "_" + method.name;
+                    if (!functions_.contains(mangled_name)) {
+                        auto resolved_ret = resolve_method_return_type(method, c.name);
+                        if (!resolved_ret) return false;
+                        std::vector<Type> params;
+                        if (method.has_receiver()) {
+                            Type self_ty; self_ty.kind = c.name; params.push_back(Type::make_ptr(std::move(self_ty), true));
+                        }
+                        for (const auto& param : method.params) {
+                            auto resolved = canonicalize_type(param.type);
+                            if (!resolved) return false;
+                            params.push_back(std::move(*resolved));
+                        }
+                        functions_[mangled_name] = FunctionInfo{
+                            .name = mangled_name,
+                            .return_type = std::move(*resolved_ret),
+                            .param_types = std::move(params)
+                        };
+                    }
+                }
+            }
+        }
+        // first pass: collect function signatures, constants, structs, and globals
         for (const auto& decl : mod.decls) {
             if (decl->is<ast::TypeAliasDecl>()) {
                 if (!register_type_alias_decl(decl->as<ast::TypeAliasDecl>())) return false;
@@ -16075,23 +16113,51 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                         }
                         emit_.pop(x64::Reg::R11); // r11 = lhs ptr, rax = rhs ptr
                         emit_.mov(x64::Reg::RCX, x64::Reg::RAX);
-                        // same pointer -> equal
-                        emit_.cmp(x64::Reg::R11, x64::Reg::RCX);
-                        std::size_t same_ptr = emit_.jcc_rel32(x64::Emitter::CC_E);
-                        // either null -> not equal
+                        std::function<void(const StructInfo&, std::vector<std::size_t>&)> emit_struct_eq_rec =
+                            [&](const StructInfo& sinfo, std::vector<std::size_t>& out_ne) {
+                                emit_.cmp(x64::Reg::R11, x64::Reg::RCX);
+                                std::size_t same_p = emit_.jcc_rel32(x64::Emitter::CC_E);
+                                emit_.test(x64::Reg::R11, x64::Reg::R11);
+                                out_ne.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                                emit_.test(x64::Reg::RCX, x64::Reg::RCX);
+                                out_ne.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
+                                for (const auto& [fname, ftype] : sinfo.fields) {
+                                    auto off_opt = sinfo.get_field_offset(fname);
+                                    if (!off_opt) continue;
+                                    auto disp = static_cast<std::int32_t>(*off_opt);
+                                    std::optional<std::string> sub_sn;
+                                    if (!std::holds_alternative<PointerType>(ftype.kind)) {
+                                        sub_sn = get_struct_name(ftype);
+                                    }
+                                    if (sub_sn) {
+                                        if (auto sub_it = structs_.find(*sub_sn);
+                                            sub_it != structs_.end() && !sub_it->second.is_view && sub_it->second.total_size > 0) {
+                                            emit_.push(x64::Reg::R11);
+                                            emit_.push(x64::Reg::RCX);
+                                            emit_.mov_load(x64::Reg::R11, x64::Reg::R11, disp);
+                                            emit_.mov_load(x64::Reg::RCX, x64::Reg::RCX, disp);
+                                            std::vector<std::size_t> sub_ne;
+                                            emit_struct_eq_rec(sub_it->second, sub_ne);
+                                            emit_.pop(x64::Reg::RCX);
+                                            emit_.pop(x64::Reg::R11);
+                                            std::size_t sub_ok = emit_.jmp_rel32_placeholder();
+                                            for (auto p : sub_ne) emit_.patch_jump(p);
+                                            emit_.pop(x64::Reg::RCX);
+                                            emit_.pop(x64::Reg::R11);
+                                            out_ne.push_back(emit_.jmp_rel32_placeholder());
+                                            emit_.patch_jump(sub_ok);
+                                            continue;
+                                        }
+                                    }
+                                    emit_.mov_load(x64::Reg::RAX, x64::Reg::R11, disp);
+                                    emit_.mov_load(x64::Reg::RDX, x64::Reg::RCX, disp);
+                                    emit_.cmp(x64::Reg::RAX, x64::Reg::RDX);
+                                    out_ne.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
+                                }
+                                emit_.patch_jump(same_p);
+                            };
                         std::vector<std::size_t> ne_jumps;
-                        emit_.test(x64::Reg::R11, x64::Reg::R11);
-                        ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
-                        emit_.test(x64::Reg::RCX, x64::Reg::RCX);
-                        ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_E));
-                        for (std::size_t off = 0; off < sit->second.total_size; off += 8) {
-                            auto disp = static_cast<std::int32_t>(off);
-                            emit_.mov_load(x64::Reg::RAX, x64::Reg::R11, disp);
-                            emit_.mov_load(x64::Reg::RDX, x64::Reg::RCX, disp);
-                            emit_.cmp(x64::Reg::RAX, x64::Reg::RDX);
-                            ne_jumps.push_back(emit_.jcc_rel32(x64::Emitter::CC_NE));
-                        }
-                        emit_.patch_jump(same_ptr);
+                        emit_struct_eq_rec(sit->second, ne_jumps);
                         emit_.mov_imm32(x64::Reg::RAX, bin.op == Op::Eq ? 1 : 0);
                         std::size_t done_jmp = emit_.jmp_rel32_placeholder();
                         for (auto p : ne_jumps) emit_.patch_jump(p);
@@ -17261,6 +17327,53 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     [[nodiscard]] bool generate_compound_assign(const ast::BinaryExpr& bin) {
         using Op = ast::BinaryExpr::Op;
         
+        // handle qualified global compound assign: mod.g_cnt += 5
+        if (bin.lhs->is<ast::FieldExpr>()) {
+            if (auto qname = get_qualified_name(*bin.lhs)) {
+                if (auto gname = resolve_global_alias(*qname)) {
+                    ast::Expr lhs_id;
+                    lhs_id.kind = ast::IdentExpr{.name = *gname};
+                    ast::BinaryExpr synth;
+                    synth.op = bin.op;
+                    synth.lhs = std::make_unique<ast::Expr>(std::move(lhs_id));
+                    synth.rhs = nullptr;
+                    auto git = globals_.find(*gname);
+                    if (git != globals_.end()) {
+                        if (!git->second.is_mut) {
+                            error(describe_rebinding_target("global", *qname));
+                            return false;
+                        }
+                        if (!generate_expr(*bin.rhs)) return false;
+                        if (git->second.type.is_float()) {
+                            if (!emit_coerce_rax_to_type(git->second.type, bin.rhs.get())) return false;
+                        }
+                        emit_.push(x64::Reg::RAX);
+                        if (!emit_load_global_base_ptr(x64::Reg::RAX)) {
+                            emit_.add_smart(x64::Reg::RSP, 8);
+                            return false;
+                        }
+                        std::int32_t goff = 0;
+                        if (!checked_global_offset(*gname, git->second.offset, goff)) {
+                            emit_.add_smart(x64::Reg::RSP, 8);
+                            return false;
+                        }
+                        emit_.mov_load(x64::Reg::RAX, x64::Reg::RAX, goff);
+                        x64::Reg rhs_reg = pick_scratch_reg({x64::Reg::RAX, x64::Reg::RDX}).value_or(x64::Reg::RCX);
+                        emit_.pop(rhs_reg);
+                        if (!emit_compound_op_rax(bin.op, rhs_reg, git->second.type)) return false;
+                        if (!git->second.type.is_float()) emit_truncate_or_extend_rax(git->second.type);
+                        emit_.push(x64::Reg::RAX);
+                        if (!emit_load_global_base_ptr(x64::Reg::RCX)) {
+                            emit_.add_smart(x64::Reg::RSP, 8);
+                            return false;
+                        }
+                        emit_.pop(x64::Reg::RAX);
+                        emit_.mov_store(x64::Reg::RCX, goff, x64::Reg::RAX);
+                        return true;
+                    }
+                }
+            }
+        }
         // handle field compound assign: player.health += 10, gs.v += 5, o.inn.x += 7
         if (bin.lhs->is<ast::FieldExpr>()) {
             const auto& field = bin.lhs->as<ast::FieldExpr>();
@@ -18050,6 +18163,23 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 std::optional<Type> target_type;
                 bool is_non_view_struct_field = false;
                 if (un.operand->is<ast::FieldExpr>()) {
+                    if (auto qname = get_qualified_name(*un.operand)) {
+                        if (auto gname = resolve_global_alias(*qname)) {
+                            if (auto git = globals_.find(*gname); git != globals_.end()) {
+                                if (!git->second.is_mut) {
+                                    error(describe_rebinding_target("global", *qname));
+                                    return false;
+                                }
+                                target_type = git->second.type.clone();
+                                is_non_view_struct_field = true; // globals are stored in 8-byte slots
+                                std::int32_t goff = 0;
+                                if (!checked_global_offset(*gname, git->second.offset, goff)) return false;
+                                if (!emit_load_global_base_ptr(x64::Reg::RAX)) return false;
+                                if (goff != 0) emit_.add_smart(x64::Reg::RAX, goff);
+                                goto inc_dec_addr_ready;
+                            }
+                        }
+                    }
                     const auto& field = un.operand->as<ast::FieldExpr>();
                     auto base_t = infer_expr_type(*field.base);
                     auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
@@ -18110,6 +18240,7 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     error("increment/decrement requires a variable");
                     return false;
                 }
+                inc_dec_addr_ready:
                 // RAX = address of target lvalue
                 Type op_type = target_type ? target_type->clone() : Type::make_primitive(PrimitiveType::I64);
                 emit_.push(x64::Reg::RAX); // [rsp] = addr

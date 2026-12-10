@@ -231,13 +231,21 @@ private:
             } else if (c == '/' && peek(1) == '*') {
                 SourceLoc start = loc_;
                 advance(); advance();
-                while (!at_end() && !(peek() == '*' && peek(1) == '/')) {
-                    advance();
+                int depth = 1;
+                while (!at_end() && depth > 0) {
+                    if (peek() == '/' && peek(1) == '*') {
+                        ++depth;
+                        advance(); advance();
+                    } else if (peek() == '*' && peek(1) == '/') {
+                        --depth;
+                        advance(); advance();
+                    } else {
+                        advance();
+                    }
                 }
-                if (at_end()) {
+                if (depth > 0) {
                     return make_token(TokenKind::Error, "unterminated block comment", start);
                 }
-                advance(); advance();
             } else {
                 break;
             }
