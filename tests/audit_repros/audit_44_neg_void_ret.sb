@@ -1,0 +1,11 @@
+struct Box {
+    v: i64,
+}
+impl Box {
+    fn touch(self) -> void {
+    }
+}
+fn main() -> i64 {
+    let b: Box = Box { v: 1 }
+    return b.touch()
+}

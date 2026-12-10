@@ -503,14 +503,26 @@ inline void vector_binary(E& e, Element type, Width width, Op op,
                 e.movdqa(d, l);
             }
         }
-        switch (op) {
-        case Op::add: if (type == Element::i32) e.paddd(d, r); else e.paddq(d, r); break;
-        case Op::sub: if (type == Element::i32) e.psubd(d, r); else e.psubq(d, r); break;
-        case Op::mul: if (type != Element::i32) return; e.pmulld(d, r); break;
-        case Op::bit_and: e.pand(d, r); break;
-        case Op::bit_or: e.por(d, r); break;
-        case Op::bit_xor: e.pxor(d, r); break;
-        default: break;
+        if (floating(type)) {
+            switch (op) {
+            case Op::add: if (type == Element::f32) e.addps(d, r); else e.addpd(d, r); break;
+            case Op::sub: if (type == Element::f32) e.subps(d, r); else e.subpd(d, r); break;
+            case Op::mul: if (type == Element::f32) e.mulps(d, r); else e.mulpd(d, r); break;
+            case Op::bit_and: e.pand(d, r); break;
+            case Op::bit_or: e.por(d, r); break;
+            case Op::bit_xor: e.pxor(d, r); break;
+            default: break;
+            }
+        } else {
+            switch (op) {
+            case Op::add: if (type == Element::i32) e.paddd(d, r); else e.paddq(d, r); break;
+            case Op::sub: if (type == Element::i32) e.psubd(d, r); else e.psubq(d, r); break;
+            case Op::mul: if (type != Element::i32) return; e.pmulld(d, r); break;
+            case Op::bit_and: e.pand(d, r); break;
+            case Op::bit_or: e.por(d, r); break;
+            case Op::bit_xor: e.pxor(d, r); break;
+            default: break;
+            }
         }
         return;
     }

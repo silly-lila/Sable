@@ -1997,11 +1997,8 @@ private:
     }
 
     std::optional<ast::ExprPtr> parse_for_iterable() {
-        std::optional<ast::ExprPtr> iter;
-        {
-            StructLitGuard no_struct(allow_struct_literals_, false);
-            iter = parse_expr();
-        }
+        StructLitGuard no_struct(allow_struct_literals_, false);
+        auto iter = parse_expr();
         if (!iter) return std::nullopt;
         if (match(TokenKind::DotDot)) {
             auto end = parse_expr();
@@ -2438,9 +2435,10 @@ private:
                         ? static_cast<std::int64_t>(-static_cast<std::uint64_t>(*val_ptr))
                         : *val_ptr;
                     explicit_value = v;
-                    next_value = v + 1;
+                    next_value = static_cast<std::int64_t>(static_cast<std::uint64_t>(v) + 1);
                 } else {
-                    explicit_value = next_value++;
+                    explicit_value = next_value;
+                    next_value = static_cast<std::int64_t>(static_cast<std::uint64_t>(next_value) + 1);
                 }
 
                 variants.push_back(ast::EnumVariantDecl{
@@ -2474,21 +2472,31 @@ private:
         } else if (auto* un = std::get_if<ast::UnaryExpr>(&e.kind)) {
             auto v = eval_const_i64(*un->operand);
             if (!v) return std::nullopt;
-            if (un->op == ast::UnaryExpr::Op::Neg) return -*v;
+            if (un->op == ast::UnaryExpr::Op::Neg)
+                return static_cast<std::int64_t>(-static_cast<std::uint64_t>(*v));
             if (un->op == ast::UnaryExpr::Op::BitNot) return ~*v;
         } else if (auto* bin = std::get_if<ast::BinaryExpr>(&e.kind)) {
             auto l = eval_const_i64(*bin->lhs);
             auto r = eval_const_i64(*bin->rhs);
             if (!l || !r) return std::nullopt;
             using Op = ast::BinaryExpr::Op;
+            auto ul = static_cast<std::uint64_t>(*l);
+            auto ur = static_cast<std::uint64_t>(*r);
+            constexpr auto i64_min = (std::numeric_limits<std::int64_t>::min)();
             switch (bin->op) {
-                case Op::Add: return *l + *r;
-                case Op::Sub: return *l - *r;
-                case Op::Mul: return *l * *r;
-                case Op::Div: return (*r != 0) ? std::optional<std::int64_t>(*l / *r) : std::nullopt;
-                case Op::Mod: return (*r != 0) ? std::optional<std::int64_t>(*l % *r) : std::nullopt;
-                case Op::Shl: return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(*l << *r) : std::nullopt;
-                case Op::Shr: return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(*l >> *r) : std::nullopt;
+                case Op::Add: return static_cast<std::int64_t>(ul + ur);
+                case Op::Sub: return static_cast<std::int64_t>(ul - ur);
+                case Op::Mul: return static_cast<std::int64_t>(ul * ur);
+                case Op::Div:
+                    if (*r == 0 || (*l == i64_min && *r == -1)) return std::nullopt;
+                    return *l / *r;
+                case Op::Mod:
+                    if (*r == 0 || (*l == i64_min && *r == -1)) return std::nullopt;
+                    return *l % *r;
+                case Op::Shl:
+                    return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(static_cast<std::int64_t>(ul << *r)) : std::nullopt;
+                case Op::Shr:
+                    return (*r >= 0 && *r < 64) ? std::optional<std::int64_t>(*l >> *r) : std::nullopt;
                 default: break;
             }
         }
@@ -2868,8 +2876,10 @@ private:
                     }
                 } else {
                     Token n = consume(TokenKind::IntLit, "expected array size");
-                    if (auto* v = std::get_if<std::int64_t>(&n.value)) {
+                    if (auto* v = std::get_if<std::int64_t>(&n.value); v && *v >= 0) {
                         size = static_cast<std::size_t>(*v);
+                    } else {
+                        error("array size must be a non-negative integer");
                     }
                 }
             }
@@ -3169,15 +3179,14 @@ private:
                 advance();
                 auto index = parse_expr();
                 consume(TokenKind::RBracket, "expected ']'");
+                if (!index) return std::nullopt;
 
-                if (index) {
-                    auto idx = std::make_unique<ast::Expr>();
-                    idx->kind = ast::IndexExpr{
-                        .base = std::move(*expr),
-                        .index = std::move(*index)
-                    };
-                    expr = std::move(idx);
-                }
+                auto idx = std::make_unique<ast::Expr>();
+                idx->kind = ast::IndexExpr{
+                    .base = std::move(*expr),
+                    .index = std::move(*index)
+                };
+                expr = std::move(idx);
             }
             else if (match(TokenKind::Dot)) {
                 Token field = consume_name("expected field name");
@@ -3190,20 +3199,21 @@ private:
                 if (looks_like_struct_literal_after()) {
                     auto qualified_name = expr_to_qualified_name(**expr);
                     if (qualified_name) {
-                        return parse_struct_literal(*qualified_name);
+                        auto sl = parse_struct_literal(*qualified_name);
+                        if (!sl) return std::nullopt;
+                        expr = std::move(sl);
                     }
                 }
             }
             else if (match(TokenKind::As)) {
                 auto target = parse_type();
-                if (target) {
-                    auto cast = std::make_unique<ast::Expr>();
-                    cast->kind = ast::CastExpr{
-                        .expr = std::move(*expr),
-                        .target_type = std::move(*target)
-                    };
-                    expr = std::move(cast);
-                }
+                if (!target) return std::nullopt;
+                auto cast = std::make_unique<ast::Expr>();
+                cast->kind = ast::CastExpr{
+                    .expr = std::move(*expr),
+                    .target_type = std::move(*target)
+                };
+                expr = std::move(cast);
             }
             else if (current().kind == TokenKind::PlusPlus &&
                      current().loc.line == previous().loc.line) {
@@ -3450,9 +3460,33 @@ private:
                     case 'n':  lit += '\n'; break;
                     case 't':  lit += '\t'; break;
                     case 'r':  lit += '\r'; break;
+                    case 'a':  lit += '\a'; break;
+                    case 'b':  lit += '\b'; break;
+                    case 'f':  lit += '\f'; break;
+                    case 'v':  lit += '\v'; break;
                     case '\\': lit += '\\'; break;
                     case '"':  lit += '"'; break;
+                    case '\'': lit += '\''; break;
                     case '0':  lit += '\0'; break;
+                    case 'x': {
+                        auto hex_val = [](char ch) -> int {
+                            if (ch >= '0' && ch <= '9') return ch - '0';
+                            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                            return -1;
+                        };
+                        if (i + 2 < raw.size()) {
+                            int hi = hex_val(raw[i + 1]);
+                            int lo = hex_val(raw[i + 2]);
+                            if (hi >= 0 && lo >= 0) {
+                                lit += static_cast<char>((hi << 4) | lo);
+                                i += 2;
+                                break;
+                            }
+                        }
+                        lit += '\\'; lit += esc;
+                        break;
+                    }
                     default:   lit += '\\'; lit += esc; break;
                 }
                 continue;
@@ -3588,7 +3622,7 @@ private:
             }
             std::int64_t val = *val_ptr;
             expr->kind = ast::LiteralExpr{
-                .value = static_cast<char>(val),
+                .value = static_cast<char32_t>(val),
                 .type = Type::make_primitive(PrimitiveType::I32)
             };
             return expr;

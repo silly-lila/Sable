@@ -615,18 +615,20 @@ public:
             return;
         }
         
-        // multiply by 3, 5, or 9 → lea trick
-        if (imm == 3) {
-            lea_scaled(dst, src, src, 2);  // [src + src*2]
-            return;
-        }
-        if (imm == 5) {
-            lea_scaled(dst, src, src, 4);  // [src + src*4]
-            return;
-        }
-        if (imm == 9) {
-            lea_scaled(dst, src, src, 8);  // [src + src*8]
-            return;
+        // multiply by 3, 5, or 9 → lea trick (rsp/r12 cannot be SIB index)
+        if (src != Reg::RSP && src != Reg::R12) {
+            if (imm == 3) {
+                lea_scaled(dst, src, src, 2);  // [src + src*2]
+                return;
+            }
+            if (imm == 5) {
+                lea_scaled(dst, src, src, 4);  // [src + src*4]
+                return;
+            }
+            if (imm == 9) {
+                lea_scaled(dst, src, src, 8);  // [src + src*8]
+                return;
+            }
         }
         
         // 32-bit immediate → use imul imm8/imm32 encoding
@@ -845,10 +847,10 @@ public:
 
     // setcc - set byte based on condition code
     void setcc(std::uint8_t cc, Reg dst) {
-        // emit REX.B only when base >= 8 (dst is R8-R15)
-        // for RAX-RDX (rm 0-3): no REX prefix needed, avoids AH/CH/DH/BH aliasing
-        // for R8-R15 (rm 8-15): emit 0x41 (REX.B) to extend register field
-        if (static_cast<std::uint8_t>(dst) >= 8) buf_.emit8(0x41);
+        // spl/bpl/sil/dil (4-7) need 0x40 REX so modrm doesn't hit ah/ch/dh/bh
+        auto d = static_cast<std::uint8_t>(dst);
+        if (d >= 8) buf_.emit8(0x41);
+        else if (d >= 4) buf_.emit8(0x40);
         buf_.emit8(0x0F);
         buf_.emit8(0x90 + cc);
         buf_.emit8(modrm(0b11, Reg::RAX, dst));
@@ -1267,6 +1269,20 @@ public:
         buf_.emit8(0x40);
         buf_.emit8(modrm(0b11, Reg(static_cast<std::uint8_t>(dst)), Reg(static_cast<std::uint8_t>(src))));
     }
+
+    void sse_fp_binop(bool is_f64, std::uint8_t opcode, XmmReg dst, XmmReg src) {
+        if (is_f64) buf_.emit8(0x66);
+        emit_rex(rex(false, Reg(static_cast<std::uint8_t>(dst)), Reg(static_cast<std::uint8_t>(src))));
+        buf_.emit8(0x0F);
+        buf_.emit8(opcode);
+        buf_.emit8(modrm(0b11, Reg(static_cast<std::uint8_t>(dst)), Reg(static_cast<std::uint8_t>(src))));
+    }
+    void addps(XmmReg dst, XmmReg src) { sse_fp_binop(false, 0x58, dst, src); }
+    void addpd(XmmReg dst, XmmReg src) { sse_fp_binop(true, 0x58, dst, src); }
+    void subps(XmmReg dst, XmmReg src) { sse_fp_binop(false, 0x5C, dst, src); }
+    void subpd(XmmReg dst, XmmReg src) { sse_fp_binop(true, 0x5C, dst, src); }
+    void mulps(XmmReg dst, XmmReg src) { sse_fp_binop(false, 0x59, dst, src); }
+    void mulpd(XmmReg dst, XmmReg src) { sse_fp_binop(true, 0x59, dst, src); }
 
     // psrldq xmm, imm8 - shift right logical double quadword by imm8 bytes (extract high qword)
     void psrldq(XmmReg dst, XmmReg src, std::uint8_t imm8) {

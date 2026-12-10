@@ -2184,5 +2184,28 @@
     "Name": "fuzz_reject_hang_fa2eca37e634",
     "File": "tests/fuzz_regressions/crash_runtime_hang_fa2eca37e634.sb",
     "ExpectedErrorContains": "cannot rebind immutable variable"
+  },
+  {
+    "kind": "compile",
+    "Name": "audit_44_positive",
+    "File": "tests/audit_repros/audit_44_positive.sb"
+  },
+  {
+    "kind": "reject",
+    "Name": "audit_44_neg_range_empty",
+    "File": "tests/audit_repros/audit_44_neg_range_empty.sb",
+    "ExpectedErrorContains": "range() accepts 1 or 2 arguments"
+  },
+  {
+    "kind": "reject",
+    "Name": "audit_44_neg_arr_size",
+    "File": "tests/audit_repros/audit_44_neg_arr_size.sb",
+    "ExpectedErrorContains": "expected array size"
+  },
+  {
+    "kind": "reject",
+    "Name": "audit_44_neg_void_ret",
+    "File": "tests/audit_repros/audit_44_neg_void_ret.sb",
+    "ExpectedErrorContains": "void"
   }
 ]
