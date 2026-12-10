@@ -752,7 +752,17 @@ private:
     std::unordered_map<const Symbol*, x64::Reg> register_bindings_;
     std::unordered_map<const Symbol*, std::uint8_t> xmm_bindings_;
     int call_free_loop_depth_ = 0;
+    int call_free_while_depth_ = 0;
     std::unordered_set<std::string> call_free_loop_addr_taken_;
+    std::unordered_set<const Symbol*> loop_reg_elided_syms_;
+    struct ThreadedSwitchCtx {
+        const ast::SwitchStmt* target_switch = nullptr;
+        std::string flag_name; // empty if `while true`
+        const ast::Expr* subj_init = nullptr;
+        std::vector<const ast::Stmt*> post_subj_stmts;
+    };
+    std::optional<ThreadedSwitchCtx> threaded_switch_ctx_;
+    bool threaded_jt_r9_active_ = false;
     std::unordered_map<const Symbol*, std::string> stack_struct_locals_;
     std::unordered_map<std::string, x64::Reg> pending_named_register_bindings_;
     std::vector<std::unordered_set<std::string>> bound_stack_elision_names_;
@@ -1642,6 +1652,7 @@ private:
             for (const auto& [_, sym] : current_scope_->symbols) {
                 register_bindings_.erase(&sym);
                 xmm_bindings_.erase(&sym);
+                loop_reg_elided_syms_.erase(&sym);
                 stack_struct_locals_.erase(&sym);
                 owned_locals_.erase(&sym);
                 accumulator_inductions_.erase(&sym);
@@ -1659,6 +1670,7 @@ private:
             for (const auto& [_, sym] : dying->symbols) {
                 register_bindings_.erase(&sym);
                 xmm_bindings_.erase(&sym);
+                loop_reg_elided_syms_.erase(&sym);
                 stack_struct_locals_.erase(&sym);
                 owned_locals_.erase(&sym);
                 accumulator_inductions_.erase(&sym);
@@ -1798,6 +1810,9 @@ private:
     [[nodiscard]] bool should_elide_bound_stack_slot(const Symbol* sym) const {
         if (!sym || !lookup_bound_reg(sym)) {
             return false;
+        }
+        if (loop_reg_elided_syms_.contains(sym)) {
+            return true;
         }
         for (auto it = bound_stack_elision_names_.rbegin(); it != bound_stack_elision_names_.rend(); ++it) {
             if (it->contains(sym->name)) {
@@ -4842,65 +4857,130 @@ private:
         return false;
     }
 
+    [[nodiscard]] static bool expr_leaf_clobbers_check(
+        const ast::Expr& expr,
+        bool& has_var_shift,
+        bool& has_index,
+        std::unordered_set<std::string>& addr_taken
+    ) {
+        return std::visit(overloaded{
+            [&](const ast::LiteralExpr&) { return true; },
+            [&](const ast::IdentExpr&) { return true; },
+            [&](const ast::UnaryExpr& e) {
+                if ((e.op == ast::UnaryExpr::Op::AddrOf || e.op == ast::UnaryExpr::Op::AddrOfMut) &&
+                    e.operand->is<ast::IdentExpr>()) {
+                    addr_taken.insert(e.operand->as<ast::IdentExpr>().name);
+                }
+                return expr_leaf_clobbers_check(*e.operand, has_var_shift, has_index, addr_taken);
+            },
+            [&](const ast::BinaryExpr& e) {
+                using Op = ast::BinaryExpr::Op;
+                if (e.op == Op::Shl || e.op == Op::Shr || e.op == Op::ShlAssign || e.op == Op::ShrAssign) {
+                    if (!e.rhs->is<ast::LiteralExpr>()) has_var_shift = true;
+                }
+                return expr_leaf_clobbers_check(*e.lhs, has_var_shift, has_index, addr_taken) &&
+                       expr_leaf_clobbers_check(*e.rhs, has_var_shift, has_index, addr_taken);
+            },
+            [&](const ast::IndexExpr& e) {
+                has_index = true;
+                return expr_leaf_clobbers_check(*e.base, has_var_shift, has_index, addr_taken) &&
+                       expr_leaf_clobbers_check(*e.index, has_var_shift, has_index, addr_taken);
+            },
+            [&](const ast::FieldExpr& e) {
+                return expr_leaf_clobbers_check(*e.base, has_var_shift, has_index, addr_taken);
+            },
+            [&](const ast::CastExpr& e) {
+                return expr_leaf_clobbers_check(*e.expr, has_var_shift, has_index, addr_taken);
+            },
+            [&](const auto&) { return false; },
+        }, expr.kind);
+    }
+
     [[nodiscard]] static bool stmt_is_leaf_registerizable(
         const ast::Stmt& stmt,
         bool top_level,
-        std::vector<std::string>& mutable_locals
+        std::vector<std::string>& mutable_locals,
+        bool& has_while,
+        bool& has_var_shift,
+        bool& has_index,
+        std::unordered_set<std::string>& addr_taken
     ) {
         return std::visit(overloaded{
             [&](const ast::LetStmt& s) {
                 if (!s.init || expr_contains_call(*s.init)) {
                     return false;
                 }
+                if (!expr_leaf_clobbers_check(*s.init, has_var_shift, has_index, addr_taken)) {
+                    return false;
+                }
                 if (s.is_mut) {
-                    if (!top_level) {
-                        return false;
+                    if (top_level) {
+                        mutable_locals.push_back(s.name);
                     }
-                    mutable_locals.push_back(s.name);
                 }
                 return true;
             },
             [&](const ast::ExprStmt& s) {
-                return !expr_contains_call(*s.expr);
+                return !expr_contains_call(*s.expr) &&
+                       expr_leaf_clobbers_check(*s.expr, has_var_shift, has_index, addr_taken);
             },
             [&](const ast::ReturnStmt& s) {
-                return !s.value || !expr_contains_call(*s.value);
+                return !s.value || (!expr_contains_call(*s.value) &&
+                                    expr_leaf_clobbers_check(*s.value, has_var_shift, has_index, addr_taken));
             },
             [&](const ast::IfStmt& s) {
-                if (expr_contains_call(*s.condition)) {
+                if (expr_contains_call(*s.condition) ||
+                    !expr_leaf_clobbers_check(*s.condition, has_var_shift, has_index, addr_taken)) {
                     return false;
                 }
                 for (const auto& inner : s.then_block) {
-                    if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals)) {
+                    if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                         return false;
                     }
                 }
                 if (s.else_block) {
                     for (const auto& inner : *s.else_block) {
-                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals)) {
+                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                             return false;
                         }
                     }
                 }
                 return true;
             },
+            [&](const ast::WhileStmt& s) {
+                has_while = true;
+                if (expr_contains_call(*s.condition) ||
+                    !expr_leaf_clobbers_check(*s.condition, has_var_shift, has_index, addr_taken)) {
+                    return false;
+                }
+                for (const auto& inner : s.body) {
+                    if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            [&](const ast::BreakStmt&) { return has_while; },
+            [&](const ast::ContinueStmt&) { return has_while; },
             [&](const ast::SwitchStmt& s) {
-                if (expr_contains_call(*s.subject)) {
+                if (expr_contains_call(*s.subject) ||
+                    !expr_leaf_clobbers_check(*s.subject, has_var_shift, has_index, addr_taken)) {
                     return false;
                 }
                 for (const auto& branch : s.cases) {
-                    if (expr_contains_call(*branch.value)) {
+                    if (expr_contains_call(*branch.value) ||
+                        !expr_leaf_clobbers_check(*branch.value, has_var_shift, has_index, addr_taken)) {
                         return false;
                     }
                     for (const auto& inner : branch.body) {
-                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals)) {
+                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                             return false;
                         }
                     }
                 }
                 if (s.else_block) {
                     for (const auto& inner : *s.else_block) {
-                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals)) {
+                        if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                             return false;
                         }
                     }
@@ -4909,7 +4989,7 @@ private:
             },
             [&](const ast::BlockStmt& s) {
                 for (const auto& inner : s.block.stmts) {
-                    if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals)) {
+                    if (!stmt_is_leaf_registerizable(*inner, false, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                         return false;
                     }
                 }
@@ -4922,22 +5002,36 @@ private:
     }
 
     [[nodiscard]] static bool try_make_function_leaf_register_plan(const ast::FnDecl& fn, FunctionLeafRegisterPlan& plan) {
-        if (!fn.has_body() || fn.params.size() > 4) {
+        if (!fn.has_body()) {
             return false;
+        }
+
+        // Only scalar/pointer params in first 4 slots are eligible for direct arg-reg binding
+        for (std::size_t i = 0; i < fn.params.size() && i < 4; ++i) {
+            const Type& pt = fn.params[i].type;
+            if (pt.is_float() || std::holds_alternative<StructType>(pt.kind) ||
+                std::holds_alternative<ArrayType>(pt.kind)) {
+                return false;
+            }
+            if (auto* prim = std::get_if<PrimitiveType>(&pt.kind)) {
+                if (*prim == PrimitiveType::Str || *prim == PrimitiveType::Void) return false;
+            }
         }
 
         const auto& body = fn.body_ref();
         std::vector<std::string> mutable_locals;
+        bool has_while = false;
+        bool has_var_shift = false;
+        bool has_index = false;
+        std::unordered_set<std::string> addr_taken;
         for (const auto& stmt : body) {
-            if (!stmt_is_leaf_registerizable(*stmt, true, mutable_locals)) {
+            if (!stmt_is_leaf_registerizable(*stmt, true, mutable_locals, has_while, has_var_shift, has_index, addr_taken)) {
                 return false;
             }
         }
 
-        // a body containing a division or modulo uses RDX as the idiv scratch
-        // register (cqo writes the sign into RDX, idiv overwrites it with the
-        // remainder). registering any live value in RDX there would store a value
-        // into a register the divide destroys, so exclude RDX entirely.
+        // a body containing a division or modulo uses RDX (and RCX for magic div)
+        // as scratch registers; variable shifts clobber RCX.
         bool body_has_divmod = false;
         for (const auto& stmt : body) {
             if (stmt_contains_divmod(*stmt)) {
@@ -4951,13 +5045,18 @@ private:
         std::unordered_set<x64::Reg> used_regs;
         if (body_has_divmod) {
             used_regs.insert(x64::Reg::RDX);
+            used_regs.insert(x64::Reg::RCX);
         }
-        for (std::size_t i = 0; i < fn.params.size(); ++i) {
-            // a divmod body must not keep a live parameter in RDX (the divide
-            // clobbers it). leave that parameter in its stack slot instead.
-            if (body_has_divmod && x64::ARG_REGS[i] == x64::Reg::RDX) {
-                continue;
-            }
+        if (has_var_shift) {
+            used_regs.insert(x64::Reg::RCX);
+        }
+        if (has_index || has_while) {
+            // R10 is used as a scratch register in indexed loads/stores and while loops
+            used_regs.insert(x64::Reg::R10);
+        }
+        for (std::size_t i = 0; i < fn.params.size() && i < 4; ++i) {
+            if (addr_taken.contains(fn.params[i].name)) continue;
+            if (used_regs.contains(x64::ARG_REGS[i])) continue;
             plan.param_regs[fn.params[i].name] = x64::ARG_REGS[i];
             used_regs.insert(x64::ARG_REGS[i]);
         }
@@ -4971,7 +5070,7 @@ private:
         };
 
         for (const auto& name : mutable_locals) {
-            if (plan.local_regs.contains(name)) {
+            if (addr_taken.contains(name) || plan.local_regs.contains(name)) {
                 continue;
             }
             bool assigned = false;
@@ -4987,6 +5086,10 @@ private:
             if (!assigned) {
                 return false;
             }
+        }
+
+        if (has_while && (fn.params.size() > 4 || !mutable_locals.empty())) {
+            return false;
         }
 
         return !plan.local_regs.empty() || !plan.param_regs.empty();
@@ -5247,18 +5350,51 @@ private:
             return weighted_uses[a] > weighted_uses[b];
         });
 
-        std::size_t count = std::min(ranked.size(), kSavedCandidates.size());
-        for (std::size_t i = 0; i < count; ++i) {
-            auto reg = kSavedCandidates[i];
-            if (param_set.contains(ranked[i])) {
-                plan.param_regs[ranked[i]] = reg;
+        // For call-free leaf functions without divmod or variable shifts, keep
+        // eligible scalar/pointer params 0..3 directly in their incoming Win64
+        // argument registers (RCX, RDX, R8, R9) so they need zero prologue saves.
+        bool leaf_caller_params_ok = !has_parallel_for;
+        if (leaf_caller_params_ok) {
+            bool dummy_while = false;
+            bool has_var_shift = false;
+            bool dummy_index = false;
+            std::vector<std::string> dummy_muts;
+            std::unordered_set<std::string> dummy_addr;
+            for (const auto& stmt : body) {
+                if (stmt_contains_call(*stmt) || stmt_contains_divmod(*stmt) ||
+                    !stmt_is_leaf_registerizable(*stmt, true, dummy_muts, dummy_while, has_var_shift, dummy_index, dummy_addr)) {
+                    leaf_caller_params_ok = false;
+                    break;
+                }
+            }
+            if (has_var_shift) leaf_caller_params_ok = false;
+        }
+
+        std::unordered_set<std::string> caller_bound_params;
+        if (leaf_caller_params_ok) {
+            for (std::size_t i = 0; i < fn.params.size() && i < 4; ++i) {
+                const auto& pname = fn.params[i].name;
+                if (eligible_set.contains(pname) && decl_counts[pname] == 1 && !address_taken.contains(pname)) {
+                    plan.param_regs[pname] = x64::ARG_REGS[i];
+                    caller_bound_params.insert(pname);
+                }
+            }
+        }
+
+        std::size_t saved_idx = 0;
+        for (const auto& name : ranked) {
+            if (caller_bound_params.contains(name)) continue;
+            if (saved_idx >= kSavedCandidates.size()) break;
+            auto reg = kSavedCandidates[saved_idx++];
+            if (param_set.contains(name)) {
+                plan.param_regs[name] = reg;
             } else {
-                plan.locals.push_back({ranked[i], reg});
+                plan.locals.push_back({name, reg});
             }
             plan.save_regs.push_back(reg);
         }
 
-        return !plan.save_regs.empty();
+        return !plan.save_regs.empty() || !plan.param_regs.empty();
     }
 
     [[nodiscard]] static bool expr_has_only_local_side_effects(const ast::Expr& expr, const std::unordered_set<std::string>& locals) {
@@ -5491,7 +5627,11 @@ private:
         current_function_saved_regs_.clear();
         xmm_bindings_.clear();
         call_free_loop_depth_ = 0;
+        call_free_while_depth_ = 0;
         call_free_loop_addr_taken_.clear();
+        loop_reg_elided_syms_.clear();
+        threaded_switch_ctx_.reset();
+        threaded_jt_r9_active_ = false;
         non_null_locals_.clear();
         stack_array_locals_.clear();
         current_fn_decl_ = &fn;
@@ -5555,6 +5695,16 @@ private:
             
             // spill param register to stack slot
             if (i < 4) {
+                if (use_saved_local_plan && !sym.type.is_float()) {
+                    if (auto reg_it = saved_local_plan.param_regs.find(param.name);
+                        reg_it != saved_local_plan.param_regs.end() && reg_it->second == x64::ARG_REGS[i]) {
+                        register_bindings_[&sym] = reg_it->second;
+                        if (!emit_coerce_reg_to_type(reg_it->second, sym.type)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
                 if (sym.type.is_float()) {
                     if (!emit_capture_float_param_to_rax(i, sym.type)) {
                         return false;
@@ -5617,7 +5767,11 @@ private:
             current_function_saved_regs_.clear();
         xmm_bindings_.clear();
         call_free_loop_depth_ = 0;
+        call_free_while_depth_ = 0;
         call_free_loop_addr_taken_.clear();
+        loop_reg_elided_syms_.clear();
+        threaded_switch_ctx_.reset();
+        threaded_jt_r9_active_ = false;
             has_current_function_return_type_ = false;
             if (pushed_function_bound_elision) {
                 bound_stack_elision_names_.pop_back();
@@ -5654,7 +5808,11 @@ private:
         if (pushed_function_bound_elision) {
         xmm_bindings_.clear();
         call_free_loop_depth_ = 0;
+        call_free_while_depth_ = 0;
         call_free_loop_addr_taken_.clear();
+        loop_reg_elided_syms_.clear();
+        threaded_switch_ctx_.reset();
+        threaded_jt_r9_active_ = false;
             bound_stack_elision_names_.pop_back();
         }
 
@@ -5710,7 +5868,11 @@ private:
         pending_named_register_bindings_.clear();
         xmm_bindings_.clear();
         call_free_loop_depth_ = 0;
+        call_free_while_depth_ = 0;
         call_free_loop_addr_taken_.clear();
+        loop_reg_elided_syms_.clear();
+        threaded_switch_ctx_.reset();
+        threaded_jt_r9_active_ = false;
 
         std::size_t scope_mark = scopes_.size();
         push_scope();
@@ -7073,16 +7235,169 @@ private:
         return true;
     }
 
-    [[nodiscard]] static bool stmt_contains_for(const ast::Stmt& stmt) {
+    void emit_mov_load_sib8(x64::Reg dst, x64::Reg base, x64::Reg idx, std::int32_t disp = 0) {
+        auto d = static_cast<std::uint8_t>(dst);
+        auto b = static_cast<std::uint8_t>(base);
+        auto x = static_cast<std::uint8_t>(idx);
+        std::uint8_t rex = static_cast<std::uint8_t>(
+            0x48 | (((d >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | (b >> 3));
+        emit_.buffer().emit8(rex);
+        emit_.buffer().emit8(0x8B);
+        std::uint8_t sib = static_cast<std::uint8_t>((3 << 6) | ((x & 7) << 3) | (b & 7));
+        if (disp == 0 && (b & 7) != 5) {
+            emit_.buffer().emit8(static_cast<std::uint8_t>(0x00 | ((d & 7) << 3) | 4));
+            emit_.buffer().emit8(sib);
+        } else if (disp >= -128 && disp <= 127) {
+            emit_.buffer().emit8(static_cast<std::uint8_t>(0x40 | ((d & 7) << 3) | 4));
+            emit_.buffer().emit8(sib);
+            emit_.buffer().emit8(static_cast<std::uint8_t>(disp & 0xFF));
+        } else {
+            emit_.buffer().emit8(static_cast<std::uint8_t>(0x80 | ((d & 7) << 3) | 4));
+            emit_.buffer().emit8(sib);
+            emit_.buffer().emit32(static_cast<std::uint32_t>(disp));
+        }
+    }
+
+    struct FastI64IndexInfo {
+        Symbol* base_sym = nullptr;
+        Symbol* idx_sym = nullptr;
+        std::int32_t byte_disp = 0;
+    };
+
+    [[nodiscard]] std::optional<FastI64IndexInfo> match_fast_i64_index(const ast::Expr& expr) {
+        if (!current_scope_ || !expr.is<ast::IndexExpr>()) return std::nullopt;
+        const auto& idx = expr.as<ast::IndexExpr>();
+        if (!idx.base->is<ast::IdentExpr>()) return std::nullopt;
+        const auto& bname = idx.base->as<ast::IdentExpr>().name;
+        if (current_scope_->lookup_inline(bname)) return std::nullopt;
+        Symbol* bsym = current_scope_->lookup(bname);
+        if (!bsym || !non_null_locals_.contains(bsym) || bsym->is_heap_array || stack_struct_locals_.contains(bsym)) {
+            return std::nullopt;
+        }
+        auto bres = canonicalize_type(bsym->type);
+        const Type& fbt = bres ? *bres : bsym->type;
+        const Type* et = nullptr;
+        if (auto* pt = std::get_if<PointerType>(&fbt.kind); pt && pt->pointee) et = pt->pointee.get();
+        else if (auto* at = std::get_if<ArrayType>(&fbt.kind); at && at->element) et = at->element.get();
+        if (!et) return std::nullopt;
+        auto eres = canonicalize_type(*et);
+        const Type& fet = eres ? *eres : *et;
+        if (fet.is_float() || !fet.is_integer() || fet.size_bytes() != 8) return std::nullopt;
+
+        const ast::IdentExpr* idx_id = nullptr;
+        std::int32_t elem_off = 0;
+        if (idx.index->is<ast::IdentExpr>()) {
+            idx_id = &idx.index->as<ast::IdentExpr>();
+        } else if (idx.index->is<ast::BinaryExpr>()) {
+            const auto& ib = idx.index->as<ast::BinaryExpr>();
+            std::int64_t imm = 0;
+            if ((ib.op == ast::BinaryExpr::Op::Add || ib.op == ast::BinaryExpr::Op::Sub) &&
+                ib.lhs->is<ast::IdentExpr>() && try_get_i64_immediate(*ib.rhs, imm) &&
+                imm >= -15 && imm <= 15) {
+                idx_id = &ib.lhs->as<ast::IdentExpr>();
+                elem_off = static_cast<std::int32_t>(ib.op == ast::BinaryExpr::Op::Add ? imm : -imm);
+            }
+        }
+        if (!idx_id || current_scope_->lookup_inline(idx_id->name)) return std::nullopt;
+        Symbol* isym = current_scope_->lookup(idx_id->name);
+        if (!isym || isym->type.is_float() || !isym->type.is_integer() || stack_struct_locals_.contains(isym)) {
+            return std::nullopt;
+        }
+        return FastI64IndexInfo{bsym, isym, elem_off * 8};
+    }
+
+    void emit_load_fast_i64_index_into(x64::Reg dst, const FastI64IndexInfo& info) {
+        x64::Reg breg = dst;
+        if (auto br = lookup_bound_reg(info.base_sym)) {
+            breg = *br;
+        } else {
+            emit_.mov_load(dst, x64::Reg::RBP, info.base_sym->stack_offset);
+        }
+        x64::Reg ireg = x64::Reg::R10;
+        if (auto ir = lookup_bound_reg(info.idx_sym); ir && *ir != x64::Reg::RSP) {
+            ireg = *ir;
+        } else {
+            if (breg == x64::Reg::R10) ireg = x64::Reg::R11;
+            emit_.mov_load(ireg, x64::Reg::RBP, info.idx_sym->stack_offset);
+        }
+        emit_mov_load_sib8(dst, breg, ireg, info.byte_disp);
+    }
+
+    [[nodiscard]] static bool expr_mentions_ident(const ast::Expr& expr, const std::string& name) {
         return std::visit(overloaded{
-            [&](const ast::ForStmt&) { return true; },
+            [&](const ast::LiteralExpr&) { return false; },
+            [&](const ast::IdentExpr& e) { return e.name == name; },
+            [&](const ast::UnaryExpr& e) { return expr_mentions_ident(*e.operand, name); },
+            [&](const ast::BinaryExpr& e) { return expr_mentions_ident(*e.lhs, name) || expr_mentions_ident(*e.rhs, name); },
+            [&](const ast::IndexExpr& e) { return expr_mentions_ident(*e.base, name) || expr_mentions_ident(*e.index, name); },
+            [&](const ast::FieldExpr& e) { return expr_mentions_ident(*e.base, name); },
+            [&](const ast::CastExpr& e) { return expr_mentions_ident(*e.expr, name); },
+            [&](const ast::CallExpr& e) {
+                if (expr_mentions_ident(*e.callee, name)) return true;
+                for (const auto& a : e.args) if (expr_mentions_ident(*a, name)) return true;
+                return false;
+            },
+            [&](const auto&) { return true; }
+        }, expr.kind);
+    }
+
+    [[nodiscard]] static bool stmt_mentions_ident(const ast::Stmt& stmt, const std::string& name) {
+        return std::visit(overloaded{
+            [&](const ast::LetStmt& s) { return s.name == name || (s.init && expr_mentions_ident(*s.init, name)); },
+            [&](const ast::ExprStmt& s) { return expr_mentions_ident(*s.expr, name); },
+            [&](const ast::ReturnStmt& s) { return s.value && expr_mentions_ident(*s.value, name); },
             [&](const ast::IfStmt& s) {
-                for (const auto& inner : s.then_block) if (stmt_contains_for(*inner)) return true;
-                if (s.else_block) for (const auto& inner : *s.else_block) if (stmt_contains_for(*inner)) return true;
+                if (expr_mentions_ident(*s.condition, name)) return true;
+                for (const auto& inner : s.then_block) if (stmt_mentions_ident(*inner, name)) return true;
+                if (s.else_block) for (const auto& inner : *s.else_block) if (stmt_mentions_ident(*inner, name)) return true;
                 return false;
             },
             [&](const ast::WhileStmt& s) {
-                for (const auto& inner : s.body) if (stmt_contains_for(*inner)) return true;
+                if (expr_mentions_ident(*s.condition, name)) return true;
+                for (const auto& inner : s.body) if (stmt_mentions_ident(*inner, name)) return true;
+                return false;
+            },
+            [&](const ast::BlockStmt& s) {
+                for (const auto& inner : s.block.stmts) if (stmt_mentions_ident(*inner, name)) return true;
+                return false;
+            },
+            [&](const ast::BreakStmt&) { return false; },
+            [&](const ast::ContinueStmt&) { return false; },
+            [&](const auto&) { return true; }
+        }, stmt.kind);
+    }
+
+    [[nodiscard]] static bool stmt_breaks_or_mutates_flag(const ast::Stmt& stmt, const std::string& flag_name) {
+        return std::visit(overloaded{
+            [&](const ast::BreakStmt&) { return true; },
+            [&](const ast::ContinueStmt&) { return true; },
+            [&](const ast::DeferStmt&) { return true; },
+            [&](const ast::LetStmt& s) { return !flag_name.empty() && s.name == flag_name; },
+            [&](const ast::ExprStmt& s) {
+                if (flag_name.empty()) return false;
+                return expr_mentions_ident(*s.expr, flag_name);
+            },
+            [&](const ast::IfStmt& s) {
+                for (const auto& inner : s.then_block) if (stmt_breaks_or_mutates_flag(*inner, flag_name)) return true;
+                if (s.else_block) for (const auto& inner : *s.else_block) if (stmt_breaks_or_mutates_flag(*inner, flag_name)) return true;
+                return false;
+            },
+            [&](const ast::BlockStmt& s) {
+                for (const auto& inner : s.block.stmts) if (stmt_breaks_or_mutates_flag(*inner, flag_name)) return true;
+                return false;
+            },
+            [&](const ast::ReturnStmt&) { return false; },
+            [&](const auto&) { return true; }
+        }, stmt.kind);
+    }
+
+    [[nodiscard]] static bool stmt_contains_for(const ast::Stmt& stmt) {
+        return std::visit(overloaded{
+            [&](const ast::ForStmt&) { return true; },
+            [&](const ast::WhileStmt&) { return true; },
+            [&](const ast::IfStmt& s) {
+                for (const auto& inner : s.then_block) if (stmt_contains_for(*inner)) return true;
+                if (s.else_block) for (const auto& inner : *s.else_block) if (stmt_contains_for(*inner)) return true;
                 return false;
             },
             [&](const ast::SwitchStmt& s) {
@@ -7630,6 +7945,26 @@ private:
             }
             if (try_generate_f64_into_xmm(*let.init, 0, 1)) {
                 emit_sse_sd_rbp(0, sym.stack_offset, 0x11);
+                return true;
+            }
+        }
+        if (call_free_while_depth_ > 0 && (sym.is_mut || threaded_jt_r9_active_) && !sym.type.is_float() &&
+            sym.type.is_integer() && sym.type.size_bytes() == 8 &&
+            !stack_struct_locals_.contains(&sym) && !call_free_loop_addr_taken_.contains(sym.name)) {
+            std::optional<x64::Reg> free_r;
+            for (x64::Reg r : {x64::Reg::R8, x64::Reg::R9}) {
+                if (threaded_jt_r9_active_ && r == x64::Reg::R9) continue;
+                if (!reg_is_reserved_or_bound(r)) {
+                    free_r = r;
+                    break;
+                }
+            }
+            if (free_r) {
+                if (!emit_let_init_expr()) return false;
+                if (!emit_coerce_rax_to_type(sym.type, let.init.get())) return false;
+                emit_.mov(*free_r, x64::Reg::RAX);
+                register_bindings_[&sym] = *free_r;
+                loop_reg_elided_syms_.insert(&sym);
                 return true;
             }
         }
@@ -9013,16 +9348,34 @@ private:
                     emit_.cmp_imm(x64::Reg::RAX, static_cast<std::int32_t>(span));
                     std::size_t default_jmp = emit_.jcc_rel32(x64::Emitter::CC_AE);
 
-                    // lea r11, [rip + disp32]
-                    emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x1D);
-                    std::size_t lea_disp_pos = emit_.buffer().pos();
-                    emit_.buffer().emit32(0);
-                    // movsxd r10, dword ptr [r11 + rax*4]
-                    emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x83);
-                    // add r11, r10
-                    emit_.add(x64::Reg::R11, x64::Reg::R10);
-                    // jmp r11
-                    emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE3);
+                    const bool allow_threaded = threaded_switch_ctx_.has_value() &&
+                        threaded_switch_ctx_->target_switch == &switch_stmt;
+                    const bool hoist_jt_r9 = allow_threaded && call_free_while_depth_ > 0 &&
+                        !threaded_jt_r9_active_ && !reg_is_reserved_or_bound(x64::Reg::R9);
+                    std::size_t lea_disp_pos = 0;
+                    if (hoist_jt_r9) {
+                        // lea r9, [rip + disp32] (hoisted jump-table base for all threaded dispatches)
+                        emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x0D);
+                        lea_disp_pos = emit_.buffer().pos();
+                        emit_.buffer().emit32(0);
+                        // movsxd r10, dword ptr [r9 + rax*4]
+                        emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x81);
+                        // add r10, r9
+                        emit_.add(x64::Reg::R10, x64::Reg::R9);
+                        // jmp r10
+                        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE2);
+                    } else {
+                        // lea r11, [rip + disp32]
+                        emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x1D);
+                        lea_disp_pos = emit_.buffer().pos();
+                        emit_.buffer().emit32(0);
+                        // movsxd r10, dword ptr [r11 + rax*4]
+                        emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x83);
+                        // add r11, r10
+                        emit_.add(x64::Reg::R11, x64::Reg::R10);
+                        // jmp r11
+                        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE3);
+                    }
 
                     std::size_t table_pos = emit_.buffer().pos();
                     emit_.buffer().patch32(lea_disp_pos, static_cast<std::uint32_t>(table_pos - (lea_disp_pos + 4)));
@@ -9032,6 +9385,10 @@ private:
 
                     std::vector<bool> slot_filled(span, false);
                     std::vector<std::size_t> done_patches;
+                    std::vector<std::size_t> default_jmps;
+                    default_jmps.push_back(default_jmp);
+                    bool prev_jt_r9 = threaded_jt_r9_active_;
+                    if (hoist_jt_r9) threaded_jt_r9_active_ = true;
                     for (std::size_t ci = 0; ci < switch_stmt.cases.size(); ++ci) {
                         std::size_t case_pos = emit_.buffer().pos();
                         emit_.note_jump_target(case_pos);
@@ -9046,7 +9403,8 @@ private:
                             pop_scope();
                             return false;
                         }
-                        if (!suite_guarantees_return(switch_stmt.cases[ci].body)) {
+                        bool guars_ret = suite_guarantees_return(switch_stmt.cases[ci].body);
+                        if (!guars_ret) {
                             if (!emit_defers_for_scope(current_scope_)) {
                                 pop_scope();
                                 pop_jt_switch();
@@ -9055,12 +9413,58 @@ private:
                             }
                         }
                         pop_scope();
-                        done_patches.push_back(emit_.jmp_rel32_placeholder());
+
+                        bool can_thread_case = allow_threaded && !guars_ret;
+                        if (can_thread_case) {
+                            for (const auto& cs : switch_stmt.cases[ci].body) {
+                                if (stmt_breaks_or_mutates_flag(*cs, threaded_switch_ctx_->flag_name)) {
+                                    can_thread_case = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (can_thread_case) {
+                            // Direct-threaded next-opcode dispatch (per-case BTB entry!)
+                            if (!generate_expr(*threaded_switch_ctx_->subj_init)) {
+                                pop_jt_switch();
+                                pop_scope();
+                                return false;
+                            }
+                            for (const ast::Stmt* ps : threaded_switch_ctx_->post_subj_stmts) {
+                                if (!generate_stmt(*ps)) {
+                                    pop_jt_switch();
+                                    pop_scope();
+                                    return false;
+                                }
+                            }
+                            if (min_val != 0) {
+                                emit_.sub_imm(x64::Reg::RAX, static_cast<std::int32_t>(min_val));
+                            }
+                            emit_.cmp_imm(x64::Reg::RAX, static_cast<std::int32_t>(span));
+                            default_jmps.push_back(emit_.jcc_rel32(x64::Emitter::CC_AE));
+                            if (hoist_jt_r9) {
+                                // movsxd r10, dword ptr [r9 + rax*4]; add r10, r9; jmp r10
+                                emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x81);
+                                emit_.add(x64::Reg::R10, x64::Reg::R9);
+                                emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE2);
+                            } else {
+                                emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x1D);
+                                std::size_t tlea = emit_.buffer().pos();
+                                emit_.buffer().emit32(static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(static_cast<std::int64_t>(table_pos) - static_cast<std::int64_t>(tlea + 4))));
+                                emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x63); emit_.buffer().emit8(0x14); emit_.buffer().emit8(0x83);
+                                emit_.add(x64::Reg::R11, x64::Reg::R10);
+                                emit_.buffer().emit8(0x41); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xE3);
+                            }
+                        } else if (!guars_ret) {
+                            done_patches.push_back(emit_.jmp_rel32_placeholder());
+                        }
                     }
 
+                    threaded_jt_r9_active_ = prev_jt_r9;
                     std::size_t default_pos = emit_.buffer().pos();
                     emit_.note_jump_target(default_pos);
-                    emit_.patch_jump(default_jmp);
+                    for (auto dj : default_jmps) emit_.patch_jump(dj);
                     for (std::size_t s = 0; s < span; ++s) {
                         if (!slot_filled[s]) {
                             emit_.buffer().patch32(table_pos + s * 4, static_cast<std::uint32_t>(static_cast<std::int32_t>(default_pos - table_pos)));
@@ -9552,6 +9956,36 @@ private:
         if (current_scope_ && stmt.expr->is<ast::BinaryExpr>()) {
             const auto& bin = stmt.expr->as<ast::BinaryExpr>();
             using Op = ast::BinaryExpr::Op;
+            if (bin.op == Op::Assign && bin.lhs->is<ast::IdentExpr>() && bin.rhs->is<ast::IdentExpr>()) {
+                const auto& lname = bin.lhs->as<ast::IdentExpr>().name;
+                const auto& rname = bin.rhs->as<ast::IdentExpr>().name;
+                if (!current_scope_->lookup_inline(lname) && !current_scope_->lookup_inline(rname)) {
+                    Symbol* lsym = current_scope_->lookup(lname);
+                    Symbol* rsym = current_scope_->lookup(rname);
+                    auto is_8b_scalar = [&](const Type& t) {
+                        auto rt = canonicalize_type(t);
+                        const Type& ft = rt ? *rt : t;
+                        if (std::holds_alternative<PointerType>(ft.kind)) return true;
+                        return ft.is_integer() && ft.size_bytes() == 8;
+                    };
+                    if (lsym && rsym && lsym->is_mut &&
+                        is_8b_scalar(lsym->type) && is_8b_scalar(rsym->type) &&
+                        !stack_struct_locals_.contains(lsym) && !stack_struct_locals_.contains(rsym) &&
+                        !owned_locals_.contains(lsym) && !owned_locals_.contains(rsym)) {
+                        if (auto lb = lookup_bound_reg(lsym)) {
+                            if (auto rb = lookup_bound_reg(rsym)) {
+                                if (*lb != *rb) emit_.mov(*lb, *rb);
+                                if (!should_elide_bound_stack_slot(lsym)) {
+                                    emit_.mov_store(x64::Reg::RBP, lsym->stack_offset, *lb);
+                                }
+                                if (non_null_locals_.contains(rsym)) non_null_locals_.insert(lsym);
+                                else non_null_locals_.erase(lsym);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             if ((bin.op == Op::AddAssign || bin.op == Op::SubAssign) && bin.lhs->is<ast::IdentExpr>()) {
                 const auto& name = bin.lhs->as<ast::IdentExpr>().name;
                 if (!current_scope_->lookup_inline(name)) {
@@ -12165,6 +12599,59 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             owned_locals_ = before_state;
         }
 
+        // Direct conditional jump for `if cmp { break }` / `if cmp { continue }` when no
+        // defers need to run, avoiding `jcc +5; jmp target`.
+        if (!if_stmt.else_block && if_stmt.then_block.size() == 1 && in_defer_depth_ == 0 &&
+            if_stmt.condition->is<ast::BinaryExpr>()) {
+            bool is_brk = if_stmt.then_block[0]->is<ast::BreakStmt>() && !break_patches_.empty();
+            bool is_cnt = if_stmt.then_block[0]->is<ast::ContinueStmt>() && !continue_patches_.empty();
+            if (is_brk || is_cnt) {
+                Scope* defer_root = nullptr;
+                if (is_brk) {
+                    auto sdepth = [](Scope* sc) -> std::size_t {
+                        std::size_t d = 0; while (sc) { ++d; sc = sc->parent; } return d;
+                    };
+                    if (!loop_defer_roots_.empty()) defer_root = loop_defer_roots_.back();
+                    if (!switch_defer_roots_.empty()) {
+                        if (!defer_root || sdepth(switch_defer_roots_.back()) > sdepth(defer_root))
+                            defer_root = switch_defer_roots_.back();
+                    }
+                } else if (!loop_defer_roots_.empty()) {
+                    defer_root = loop_defer_roots_.back();
+                }
+                bool has_pending_defers = false;
+                for (Scope* sc = current_scope_; sc; sc = sc->parent) {
+                    if (!sc->defers.empty()) { has_pending_defers = true; break; }
+                    if (sc == defer_root) break;
+                }
+                const auto& cb = if_stmt.condition->as<ast::BinaryExpr>();
+                auto lt = infer_expr_type(*cb.lhs);
+                auto rt = infer_expr_type(*cb.rhs);
+                bool is_fp = (lt && lt->is_float()) || (rt && rt->is_float());
+                using Op = ast::BinaryExpr::Op;
+                std::optional<Op> inv_op;
+                if (!has_pending_defers && !is_fp) {
+                    switch (cb.op) {
+                        case Op::Eq: inv_op = Op::Ne; break;
+                        case Op::Ne: inv_op = Op::Eq; break;
+                        case Op::Lt: inv_op = Op::Ge; break;
+                        case Op::Le: inv_op = Op::Gt; break;
+                        case Op::Gt: inv_op = Op::Le; break;
+                        case Op::Ge: inv_op = Op::Lt; break;
+                        default: break;
+                    }
+                }
+                if (inv_op) {
+                    auto saved_op = cb.op;
+                    const_cast<ast::BinaryExpr&>(cb).op = *inv_op;
+                    auto& target_patches = is_brk ? break_patches_.back() : continue_patches_.back();
+                    bool ok = emit_condition_false_jumps(*if_stmt.condition, target_patches);
+                    const_cast<ast::BinaryExpr&>(cb).op = saved_op;
+                    return ok;
+                }
+            }
+        }
+
         std::vector<std::size_t> false_patches;
         if (!emit_condition_false_jumps(*if_stmt.condition, false_patches)) return false;
 
@@ -13431,11 +13918,141 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
         break_patches_.push_back({});
         continue_patches_.push_back({});
+        {
+            std::size_t rem = emit_.buffer().pos() & 15;
+            if (rem != 0) {
+                std::size_t pad = 16 - rem;
+                static constexpr std::uint8_t kNop1[] = {0x90};
+                static constexpr std::uint8_t kNop2[] = {0x66, 0x90};
+                static constexpr std::uint8_t kNop3[] = {0x0F, 0x1F, 0x00};
+                static constexpr std::uint8_t kNop4[] = {0x0F, 0x1F, 0x40, 0x00};
+                static constexpr std::uint8_t kNop5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+                static constexpr std::uint8_t kNop6[] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+                static constexpr std::uint8_t kNop7[] = {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00};
+                static constexpr std::uint8_t kNop8[] = {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+                while (pad > 0) {
+                    const std::uint8_t* seq = kNop8;
+                    std::size_t n = pad >= 8 ? 8 : pad;
+                    switch (n) {
+                        case 1: seq = kNop1; break;
+                        case 2: seq = kNop2; break;
+                        case 3: seq = kNop3; break;
+                        case 4: seq = kNop4; break;
+                        case 5: seq = kNop5; break;
+                        case 6: seq = kNop6; break;
+                        case 7: seq = kNop7; break;
+                        default: seq = kNop8; n = 8; break;
+                    }
+                    for (std::size_t k = 0; k < n; ++k) emit_.buffer().emit8(seq[k]);
+                    pad -= n;
+                }
+            }
+        }
         std::size_t loop_start = emit_.buffer().pos();
         emit_.note_jump_target(loop_start);
 
         std::vector<std::size_t> jz_patches;
         if (!emit_condition_false_jumps(*while_stmt.condition, jz_patches)) return false;
+
+        // Detect call-free while loops for R8/R9 local regalloc & threaded switch dispatch
+        std::unordered_set<std::string> while_addr_taken;
+        bool while_call_free = suite_is_call_free(while_stmt.body, while_addr_taken);
+        std::unordered_set<std::string> prev_while_addr;
+        if (while_call_free) {
+            if (call_free_loop_depth_ == 0) {
+                call_free_loop_addr_taken_ = while_addr_taken;
+            } else {
+                prev_while_addr = call_free_loop_addr_taken_;
+                call_free_loop_addr_taken_.insert(while_addr_taken.begin(), while_addr_taken.end());
+            }
+            call_free_loop_depth_++;
+            call_free_while_depth_++;
+        }
+        auto prev_threaded = std::move(threaded_switch_ctx_);
+        threaded_switch_ctx_.reset();
+        threaded_jt_r9_active_ = false;
+
+        // Check for direct-threaded switch-in-while pattern:
+        // `while flag != 0 { let op = expr; [ip += 1;] switch op { ... } }`
+        if (while_call_free && !while_stmt.body.empty() && while_stmt.body.back()->is<ast::SwitchStmt>()) {
+            std::optional<std::string> flag_opt;
+            if (while_stmt.condition->is<ast::LiteralExpr>()) {
+                if (auto* b = std::get_if<bool>(&while_stmt.condition->as<ast::LiteralExpr>().value); b && *b) {
+                    flag_opt = "";
+                }
+            } else if (while_stmt.condition->is<ast::BinaryExpr>()) {
+                const auto& cb = while_stmt.condition->as<ast::BinaryExpr>();
+                std::int64_t z = -1;
+                if (cb.op == ast::BinaryExpr::Op::Ne && cb.lhs->is<ast::IdentExpr>() &&
+                    try_get_i64_immediate(*cb.rhs, z) && z == 0) {
+                    flag_opt = cb.lhs->as<ast::IdentExpr>().name;
+                }
+            }
+            const auto& sw = while_stmt.body.back()->as<ast::SwitchStmt>();
+            if (flag_opt && sw.subject->is<ast::IdentExpr>() && while_stmt.body.size() >= 2 && while_stmt.body.size() <= 4) {
+                const std::string& subj_name = sw.subject->as<ast::IdentExpr>().name;
+                if (while_stmt.body[0]->is<ast::LetStmt>()) {
+                    const auto& let0 = while_stmt.body[0]->as<ast::LetStmt>();
+                    if (let0.name == subj_name && let0.init && !let0.is_mut) {
+                        bool ok_prefix = true;
+                        std::vector<const ast::Stmt*> post_stmts;
+                        for (std::size_t pi = 1; pi + 1 < while_stmt.body.size(); ++pi) {
+                            const ast::Stmt& ps = *while_stmt.body[pi];
+                            // Only allow simple i64 `x += imm` / `x -= imm` ExprStmts that don't clobber RAX
+                            if (!ps.is<ast::ExprStmt>() || !ps.as<ast::ExprStmt>().expr->is<ast::BinaryExpr>()) {
+                                ok_prefix = false; break;
+                            }
+                            const auto& pb = ps.as<ast::ExprStmt>().expr->as<ast::BinaryExpr>();
+                            std::int64_t pimm = 0;
+                            if ((pb.op != ast::BinaryExpr::Op::AddAssign && pb.op != ast::BinaryExpr::Op::SubAssign) ||
+                                !pb.lhs->is<ast::IdentExpr>() || !try_get_i64_immediate(*pb.rhs, pimm) ||
+                                pb.lhs->as<ast::IdentExpr>().name == subj_name ||
+                                (!flag_opt->empty() && pb.lhs->as<ast::IdentExpr>().name == *flag_opt)) {
+                                ok_prefix = false; break;
+                            }
+                            Symbol* psym = current_scope_ ? current_scope_->lookup(pb.lhs->as<ast::IdentExpr>().name) : nullptr;
+                            if (!psym || !psym->is_mut || psym->type.is_float() || psym->type.size_bytes() < 8) {
+                                ok_prefix = false; break;
+                            }
+                            post_stmts.push_back(&ps);
+                        }
+                        if (ok_prefix) {
+                            for (const auto& br : sw.cases) {
+                                for (const auto& cs : br.body) {
+                                    if (stmt_mentions_ident(*cs, subj_name)) { ok_prefix = false; break; }
+                                }
+                                if (!ok_prefix) break;
+                            }
+                        }
+                        if (ok_prefix && sw.else_block) {
+                            for (const auto& cs : *sw.else_block) {
+                                if (stmt_mentions_ident(*cs, subj_name)) { ok_prefix = false; break; }
+                            }
+                        }
+                        if (ok_prefix) {
+                            threaded_switch_ctx_ = ThreadedSwitchCtx{
+                                .target_switch = &sw,
+                                .flag_name = *flag_opt,
+                                .subj_init = let0.init.get(),
+                                .post_subj_stmts = std::move(post_stmts),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        auto leave_while_cf = [&]() {
+            threaded_switch_ctx_ = std::move(prev_threaded);
+            if (while_call_free) {
+                call_free_while_depth_--;
+                call_free_loop_depth_--;
+                if (call_free_loop_depth_ == 0) {
+                    call_free_loop_addr_taken_.clear();
+                } else {
+                    call_free_loop_addr_taken_ = std::move(prev_while_addr);
+                }
+            }
+        };
 
         // Body (with new scope)
         push_scope();
@@ -13443,17 +14060,20 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         while_loop_depth_++;
         if (!generate_stmt_list(while_stmt.body)) {
             while_loop_depth_--;
+            leave_while_cf();
             loop_defer_roots_.pop_back();
             pop_scope();
             return false;
         }
         if (!emit_defers_for_scope(current_scope_)) {
             while_loop_depth_--;
+            leave_while_cf();
             loop_defer_roots_.pop_back();
             pop_scope();
             return false;
         }
         while_loop_depth_--;
+        leave_while_cf();
         loop_defer_roots_.pop_back();
         pop_scope();
 
@@ -14573,6 +15193,15 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     return std::nullopt;
                 };
 
+                if (auto ridx = match_fast_i64_index(*bin->rhs)) {
+                    if (!reg_is_bound(x64::Reg::R11) && !reg_is_bound(x64::Reg::R10)) {
+                        if (!generate_expr(*bin->lhs)) return false;
+                        emit_load_fast_i64_index_into(x64::Reg::R11, *ridx);
+                        emit_.cmp(x64::Reg::RAX, x64::Reg::R11);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
+                        return true;
+                    }
+                }
                 if (auto lhs_bound = try_lookup_bound_for_ident(*bin->lhs)) {
                     if (auto rhs_bound = try_lookup_bound_for_ident(*bin->rhs)) {
                         emit_.cmp(*lhs_bound, *rhs_bound);
@@ -17479,6 +18108,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     [&](const auto&) { return false; }
                 }, e.kind);
             };
+            if (auto ridx = match_fast_i64_index(*bin.rhs)) {
+                if (!reg_is_bound(x64::Reg::R11) && !reg_is_bound(x64::Reg::R10)) {
+                    if (!generate_expr(*bin.lhs)) return false;
+                    emit_load_fast_i64_index_into(x64::Reg::R11, *ridx);
+                    return emit_binary_with_rhs_reg(bin.op, x64::Reg::R11);
+                }
+            }
             std::optional<x64::Reg> save_reg;
             if (!reg_is_bound(x64::Reg::R8)) save_reg = x64::Reg::R8;
             else if (!reg_is_bound(x64::Reg::R9)) save_reg = x64::Reg::R9;
@@ -17910,9 +18546,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     }
                 }
             }
+            auto fast_idx_info = (fast_base_sym && !fast_base_sym->is_heap_array &&
+                                  is_typed_raw && elem_type && !can_generate_pure_expr(*idx.index))
+                                     ? match_fast_i64_index(*idx.index)
+                                     : std::nullopt;
             auto pure_idx_reg = (fast_base_sym && !fast_base_sym->is_heap_array &&
                                  is_typed_raw && elem_type &&
-                                 can_generate_pure_expr(*idx.index))
+                                 (can_generate_pure_expr(*idx.index) || fast_idx_info.has_value()))
                                     ? pick_scratch_reg({x64::Reg::RAX, x64::Reg::R11})
                                     : std::nullopt;
             if (pure_idx_reg) {
@@ -17952,7 +18592,11 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     }
                 }
                 if (!direct_idx) {
-                    if (!generate_pure_expr_into(*idx.index, idx_reg)) return false;
+                    if (fast_idx_info) {
+                        emit_load_fast_i64_index_into(idx_reg, *fast_idx_info);
+                    } else if (!generate_pure_expr_into(*idx.index, idx_reg)) {
+                        return false;
+                    }
                 }
                 x64::Reg base_reg = x64::Reg::R11;
                 if (auto breg = lookup_bound_reg(fast_base_sym)) {
@@ -18087,6 +18731,42 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             }
             if (pointee_type) {
                 if (!emit_coerce_rax_to_type(*pointee_type, bin.rhs.get())) return false;
+            }
+            // Fast path: 64-bit scalar/pointer store through a local/param pointer IdentExpr
+            // without push/pop or RCX clobbering.
+            bool fast_64_pointee = !pointee_type.has_value();
+            if (pointee_type) {
+                auto rpt = canonicalize_type(*pointee_type);
+                const Type& fpt = rpt ? *rpt : *pointee_type;
+                if (std::holds_alternative<PointerType>(fpt.kind)) {
+                    fast_64_pointee = true;
+                } else if (auto* prim = std::get_if<PrimitiveType>(&fpt.kind)) {
+                    fast_64_pointee = (*prim == PrimitiveType::I64 || *prim == PrimitiveType::U64 ||
+                                       *prim == PrimitiveType::F64 || *prim == PrimitiveType::Ptr);
+                }
+            }
+            if (fast_64_pointee && deref.operand->is<ast::IdentExpr>() && current_scope_) {
+                const auto& pname = deref.operand->as<ast::IdentExpr>().name;
+                if (!current_scope_->lookup_inline(pname)) {
+                    if (Symbol* psym = current_scope_->lookup(pname);
+                        psym && !psym->is_heap_array && !stack_struct_locals_.contains(psym)) {
+                        x64::Reg preg = x64::Reg::R11;
+                        if (auto breg = lookup_bound_reg(psym); breg && *breg != x64::Reg::RAX) {
+                            preg = *breg;
+                        } else {
+                            emit_.mov_load(preg, x64::Reg::RBP, psym->stack_offset);
+                        }
+                        if (non_null_locals_.contains(psym)) {
+                            emit_.mov_store(preg, 0, x64::Reg::RAX);
+                        } else {
+                            emit_.test(preg, preg);
+                            std::size_t skip = emit_.jcc_rel32(x64::Emitter::CC_E);
+                            emit_.mov_store(preg, 0, x64::Reg::RAX);
+                            emit_.patch_jump(skip);
+                        }
+                        return true;
+                    }
+                }
             }
             emit_.push(x64::Reg::RAX);
             if (!generate_expr(*deref.operand)) {
@@ -18878,6 +19558,33 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
     [[nodiscard]] bool generate_unary(const ast::UnaryExpr& un) {
         using Op = ast::UnaryExpr::Op;
 
+        // Fast path: direct 64-bit dereference of a register-bound pointer IdentExpr
+        if (un.op == Op::Deref && un.operand->is<ast::IdentExpr>() && current_scope_) {
+            const auto& pname = un.operand->as<ast::IdentExpr>().name;
+            if (!current_scope_->lookup_inline(pname)) {
+                if (Symbol* psym = current_scope_->lookup(pname);
+                    psym && !psym->is_heap_array && !stack_struct_locals_.contains(psym)) {
+                    if (auto breg = lookup_bound_reg(psym); breg && *breg != x64::Reg::RAX) {
+                        auto resolved = canonicalize_type(psym->type);
+                        const Type& t = resolved ? *resolved : psym->type;
+                        if (auto* ptr = std::get_if<PointerType>(&t.kind); ptr && ptr->pointee) {
+                            auto rpt = canonicalize_type(*ptr->pointee);
+                            const Type& fpt = rpt ? *rpt : *ptr->pointee;
+                            bool is_64 = std::holds_alternative<PointerType>(fpt.kind);
+                            if (auto* prim = std::get_if<PrimitiveType>(&fpt.kind)) {
+                                is_64 = (*prim == PrimitiveType::I64 || *prim == PrimitiveType::U64 ||
+                                         *prim == PrimitiveType::F64 || *prim == PrimitiveType::Ptr);
+                            }
+                            if (is_64) {
+                                emit_.mov_load(x64::Reg::RAX, *breg, 0);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Addr-of needs the raw operand, not its loaded value.
         if (un.op != Op::AddrOf && un.op != Op::AddrOfMut) {
             // Generate operand -> RAX
@@ -19312,6 +20019,81 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             return generate_inlined_safe_call(call, it->second);
         }
 
+        // Inline tiny call-free void leaf helpers (<= 2 stmts, no returns/lets/defers,
+        // IdentExpr args matching caller symbols) directly with aliased param bindings.
+        if (!it->second.is_extern && it->second.decl && it->second.decl->has_body() &&
+            it->second.return_type.is_void() &&
+            call.args.size() == it->second.decl->params.size() &&
+            it->second.decl->body_ref().size() <= 2 &&
+            it->second.decl != current_fn_decl_) {
+            const auto& cbody = it->second.decl->body_ref();
+            bool tiny_ok = !cbody.empty();
+            std::function<bool(const ast::Stmt&)> check_tiny = [&](const ast::Stmt& st) -> bool {
+                return std::visit(overloaded{
+                    [&](const ast::ExprStmt& es) { return !expr_contains_call(*es.expr); },
+                    [&](const ast::WhileStmt& ws) {
+                        if (expr_contains_call(*ws.condition)) return false;
+                        for (const auto& s2 : ws.body) if (!check_tiny(*s2)) return false;
+                        return true;
+                    },
+                    [&](const ast::IfStmt& ifs) {
+                        if (expr_contains_call(*ifs.condition)) return false;
+                        for (const auto& s2 : ifs.then_block) if (!check_tiny(*s2)) return false;
+                        if (ifs.else_block) for (const auto& s2 : *ifs.else_block) if (!check_tiny(*s2)) return false;
+                        return true;
+                    },
+                    [&](const ast::BreakStmt&) { return true; },
+                    [&](const ast::ContinueStmt&) { return true; },
+                    [&](const auto&) { return false; }
+                }, st.kind);
+            };
+            for (const auto& st : cbody) {
+                if (!check_tiny(*st)) { tiny_ok = false; break; }
+            }
+            // Check no param is mutated directly and all call args are non-inline local/param Idents
+            std::vector<Symbol*> caller_syms;
+            if (tiny_ok) {
+                for (std::size_t i = 0; i < call.args.size(); ++i) {
+                    if (it->second.decl->params[i].is_mut) { tiny_ok = false; break; }
+                    auto* id = std::get_if<ast::IdentExpr>(&call.args[i]->kind);
+                    if (!id || current_scope_->lookup_inline(id->name) || globals_.contains(id->name)) {
+                        tiny_ok = false; break;
+                    }
+                    Symbol* csym = current_scope_->lookup(id->name);
+                    if (!csym || csym->is_heap_array || stack_struct_locals_.contains(csym) ||
+                        stack_array_locals_.contains(csym)) {
+                        tiny_ok = false; break;
+                    }
+                    caller_syms.push_back(csym);
+                }
+            }
+            if (tiny_ok) {
+                push_scope();
+                std::vector<const Symbol*> added_bindings;
+                std::vector<const Symbol*> added_nn;
+                for (std::size_t i = 0; i < caller_syms.size(); ++i) {
+                    auto pt = canonicalize_type(it->second.decl->params[i].type);
+                    Type resolved_pt = pt ? std::move(*pt) : it->second.decl->params[i].type.clone();
+                    Symbol& psym = current_scope_->define(it->second.decl->params[i].name, std::move(resolved_pt), false);
+                    psym.stack_offset = caller_syms[i]->stack_offset;
+                    if (auto breg = lookup_bound_reg(caller_syms[i])) {
+                        register_bindings_[&psym] = *breg;
+                        added_bindings.push_back(&psym);
+                    }
+                    if (non_null_locals_.contains(caller_syms[i])) {
+                        non_null_locals_.insert(&psym);
+                        added_nn.push_back(&psym);
+                    }
+                }
+                bool ok = generate_stmt_list(cbody);
+                for (const Symbol* ps : added_bindings) register_bindings_.erase(ps);
+                for (const Symbol* ps : added_nn) non_null_locals_.erase(ps);
+                pop_scope();
+                return ok;
+            }
+        }
+
+
         if (call.args.size() != it->second.param_types.size()) {
             error(std::format("function '{}' expects {} argument(s), got {}",
                               resolved_target, it->second.param_types.size(), call.args.size()));
@@ -19321,47 +20103,192 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         std::size_t nargs = call.args.size();
         std::size_t reg_args = nargs < 4 ? nargs : 4;
 
-        for (std::size_t i = 0; i < call.args.size(); ++i) {
-            if (!generate_call_arg_for_push(*call.args[i], it->second.param_types[i], i)) {
-                return false;
+        // Fast path: marshal simple scalar/pointer/literal/&local args directly into
+        // ABI registers and stack slots without push/reload traffic.
+        struct DirectCallArg {
+            enum class Kind { Reg, StackSlot, AddrLocal, Imm } kind = Kind::Imm;
+            x64::Reg src_reg = x64::Reg::RAX;
+            std::int32_t offset = 0;
+            std::int64_t imm = 0;
+            bool need_coerce = false;
+            Type target_type;
+        };
+        std::vector<DirectCallArg> direct_args;
+        bool can_direct_marshal = (nargs <= 8);
+        if (can_direct_marshal) {
+            direct_args.reserve(nargs);
+            for (std::size_t i = 0; i < nargs; ++i) {
+                auto pt_res = canonicalize_type(it->second.param_types[i]);
+                const Type& pt = pt_res ? *pt_res : it->second.param_types[i];
+                bool pt_ok = pt.is_integer() || is_bool_type(pt) ||
+                             std::holds_alternative<PointerType>(pt.kind);
+                if (!pt_ok || pt.is_float() || is_string_type(pt)) {
+                    can_direct_marshal = false;
+                    break;
+                }
+                const ast::Expr& a = *call.args[i];
+                if (auto* id = std::get_if<ast::IdentExpr>(&a.kind)) {
+                    if (current_scope_->lookup_inline(id->name) || globals_.contains(id->name) ||
+                        constants_.contains(id->name) || enums_.contains(id->name) ||
+                        functions_.contains(id->name)) {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    Symbol* sym = current_scope_->lookup(id->name);
+                    if (!sym || sym->type.is_float() || is_string_type(sym->type) ||
+                        sym->is_heap_array || stack_struct_locals_.contains(sym) ||
+                        stack_array_locals_.contains(sym)) {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    auto st_res = canonicalize_type(sym->type);
+                    const Type& st = st_res ? *st_res : sym->type;
+                    if (!(st.is_integer() || is_bool_type(st) || std::holds_alternative<PointerType>(st.kind))) {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    DirectCallArg da;
+                    da.target_type = pt.clone();
+                    da.need_coerce = pt.is_integer() || is_bool_type(pt);
+                    if (auto breg = lookup_bound_reg(sym)) {
+                        if (*breg == x64::Reg::RCX || *breg == x64::Reg::RDX ||
+                            *breg == x64::Reg::R8 || *breg == x64::Reg::R9) {
+                            can_direct_marshal = false;
+                            break;
+                        }
+                        da.kind = DirectCallArg::Kind::Reg;
+                        da.src_reg = *breg;
+                    } else {
+                        da.kind = DirectCallArg::Kind::StackSlot;
+                        da.offset = sym->stack_offset;
+                    }
+                    direct_args.push_back(std::move(da));
+                } else if (auto* lit = std::get_if<ast::LiteralExpr>(&a.kind)) {
+                    DirectCallArg da;
+                    da.kind = DirectCallArg::Kind::Imm;
+                    da.target_type = pt.clone();
+                    if (auto* iv = std::get_if<std::int64_t>(&lit->value)) {
+                        da.imm = *iv;
+                    } else if (auto* uv = std::get_if<std::uint64_t>(&lit->value)) {
+                        da.imm = static_cast<std::int64_t>(*uv);
+                    } else if (auto* bv = std::get_if<bool>(&lit->value)) {
+                        da.imm = *bv ? 1 : 0;
+                    } else {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    direct_args.push_back(std::move(da));
+                } else if (auto* un = std::get_if<ast::UnaryExpr>(&a.kind);
+                           un && (un->op == ast::UnaryExpr::Op::AddrOf || un->op == ast::UnaryExpr::Op::AddrOfMut) &&
+                           un->operand->is<ast::IdentExpr>()) {
+                    const auto& nm = un->operand->as<ast::IdentExpr>().name;
+                    if (current_scope_->lookup_inline(nm) || globals_.contains(nm)) {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    Symbol* sym = current_scope_->lookup(nm);
+                    if (!sym || sym->is_heap_array || stack_struct_locals_.contains(sym) ||
+                        stack_array_locals_.contains(sym) || lookup_bound_reg(sym).has_value()) {
+                        can_direct_marshal = false;
+                        break;
+                    }
+                    DirectCallArg da;
+                    da.kind = DirectCallArg::Kind::AddrLocal;
+                    da.offset = sym->stack_offset;
+                    da.target_type = pt.clone();
+                    direct_args.push_back(std::move(da));
+                } else {
+                    can_direct_marshal = false;
+                    break;
+                }
             }
         }
 
-        std::size_t alloc = 0;
-        std::int64_t cleanup = 0;
-        if (!checked_call_frame("direct call", nargs, alloc, cleanup)) {
-            return false;
-        }
-        emit_.sub_imm(x64::Reg::RSP, static_cast<std::int32_t>(alloc));
+        if (can_direct_marshal) {
+            std::size_t stack_args = nargs > 4 ? nargs - 4 : 0;
+            std::size_t direct_alloc = ((32 + stack_args * 8) + 15) & ~static_cast<std::size_t>(15);
+            emit_.sub_imm(x64::Reg::RSP, static_cast<std::int32_t>(direct_alloc));
 
-        for (std::size_t i = 0; i < reg_args; ++i) {
-            std::int32_t src_off = 0;
-            if (!checked_call_source_offset("direct call", alloc, nargs, i, src_off)) return false;
-            if (!emit_indirect_arg_to_abi_slot(i, it->second.param_types[i], src_off, 0, false)) {
+            auto emit_direct_into = [&](x64::Reg dst, const DirectCallArg& da) -> bool {
+                switch (da.kind) {
+                    case DirectCallArg::Kind::Reg:
+                        if (dst != da.src_reg) emit_.mov(dst, da.src_reg);
+                        break;
+                    case DirectCallArg::Kind::StackSlot:
+                        emit_.mov_load(dst, x64::Reg::RBP, da.offset);
+                        break;
+                    case DirectCallArg::Kind::AddrLocal:
+                        emit_.lea(dst, x64::Reg::RBP, da.offset);
+                        break;
+                    case DirectCallArg::Kind::Imm:
+                        emit_.mov_smart(dst, da.imm);
+                        break;
+                }
+                if (da.need_coerce) {
+                    if (!emit_coerce_reg_to_type(dst, da.target_type)) return false;
+                }
+                return true;
+            };
+
+            for (std::size_t i = 4; i < nargs; ++i) {
+                if (!emit_direct_into(x64::Reg::RAX, direct_args[i])) return false;
+                emit_.mov_store(x64::Reg::RSP, static_cast<std::int32_t>(32 + (i - 4) * 8), x64::Reg::RAX);
+            }
+            for (std::size_t i = 0; i < reg_args; ++i) {
+                if (!emit_direct_into(x64::ARG_REGS[i], direct_args[i])) return false;
+            }
+
+            emit_.buffer().emit8(0xE8);
+            std::size_t fixup_site = emit_.buffer().pos();
+            emit_.buffer().emit32(0);
+            call_fixups_.push_back(CallFixup{
+                .call_site = fixup_site,
+                .target_fn = resolved_target
+            });
+            emit_.add_smart(x64::Reg::RSP, static_cast<std::int64_t>(direct_alloc));
+        } else {
+            for (std::size_t i = 0; i < call.args.size(); ++i) {
+                if (!generate_call_arg_for_push(*call.args[i], it->second.param_types[i], i)) {
+                    return false;
+                }
+            }
+
+            std::size_t alloc = 0;
+            std::int64_t cleanup = 0;
+            if (!checked_call_frame("direct call", nargs, alloc, cleanup)) {
                 return false;
             }
-        }
+            emit_.sub_imm(x64::Reg::RSP, static_cast<std::int32_t>(alloc));
 
-        for (std::size_t i = 4; i < nargs; ++i) {
-            std::int32_t src_off = 0;
-            std::int32_t dest_off = 0;
-            if (!checked_call_source_offset("direct call", alloc, nargs, i, src_off)) return false;
-            if (!checked_call_dest_offset("direct call", i, dest_off)) return false;
-            if (!emit_indirect_arg_to_abi_slot(i, it->second.param_types[i], src_off, dest_off, true)) {
-                return false;
+            for (std::size_t i = 0; i < reg_args; ++i) {
+                std::int32_t src_off = 0;
+                if (!checked_call_source_offset("direct call", alloc, nargs, i, src_off)) return false;
+                if (!emit_indirect_arg_to_abi_slot(i, it->second.param_types[i], src_off, 0, false)) {
+                    return false;
+                }
             }
+
+            for (std::size_t i = 4; i < nargs; ++i) {
+                std::int32_t src_off = 0;
+                std::int32_t dest_off = 0;
+                if (!checked_call_source_offset("direct call", alloc, nargs, i, src_off)) return false;
+                if (!checked_call_dest_offset("direct call", i, dest_off)) return false;
+                if (!emit_indirect_arg_to_abi_slot(i, it->second.param_types[i], src_off, dest_off, true)) {
+                    return false;
+                }
+            }
+
+            emit_.buffer().emit8(0xE8);
+            std::size_t fixup_site = emit_.buffer().pos();
+            emit_.buffer().emit32(0);
+
+            call_fixups_.push_back(CallFixup{
+                .call_site = fixup_site,
+                .target_fn = resolved_target
+            });
+
+            emit_.add_smart(x64::Reg::RSP, cleanup);
         }
-
-        emit_.buffer().emit8(0xE8);
-        std::size_t fixup_site = emit_.buffer().pos();
-        emit_.buffer().emit32(0);
-
-        call_fixups_.push_back(CallFixup{
-            .call_site = fixup_site,
-            .target_fn = resolved_target
-        });
-
-        emit_.add_smart(x64::Reg::RSP, cleanup);
 
         if (it->second.return_type.is_float()) {
             emit_capture_indirect_float_return(it->second.return_type);
