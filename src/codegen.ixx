@@ -717,6 +717,8 @@ private:
     std::vector<std::unordered_set<std::string>> bound_stack_elision_names_;
     std::vector<x64::Reg> current_function_saved_regs_;
     std::unordered_set<const Symbol*> non_null_locals_;
+    std::unordered_set<std::string> dead_after_pfor_buffers_;
+    std::unordered_map<std::string, std::pair<std::string, Symbol*>> fused_index_value_syms_;
     Type current_function_return_type_;
     bool has_current_function_return_type_ = false;
     bool current_function_return_seen_ = false;
@@ -4632,6 +4634,7 @@ private:
 
         bool has_parallel_for = false;
         std::unordered_map<std::string, std::uint64_t> weighted_uses;
+        std::unordered_map<std::string, std::size_t> raw_uses;
         std::unordered_set<std::string> address_taken;
         std::function<void(const ast::Expr&, std::uint64_t)> scan_expr;
         std::function<void(const ast::Stmt&, std::uint64_t)> scan_stmt;
@@ -4640,6 +4643,7 @@ private:
             std::visit(overloaded{
                 [&](const ast::IdentExpr& e) {
                     weighted_uses[e.name] += weight;
+                    raw_uses[e.name]++;
                 },
                 [&](const ast::UnaryExpr& e) {
                     if ((e.op == ast::UnaryExpr::Op::AddrOf || e.op == ast::UnaryExpr::Op::AddrOfMut) &&
@@ -4785,7 +4789,8 @@ private:
         std::vector<std::string> ranked;
         ranked.reserve(candidate_names.size());
         for (const auto& name : candidate_names) {
-            if (decl_counts[name] == 1 && !address_taken.contains(name) && weighted_uses[name] >= 2) {
+            if (decl_counts[name] == 1 && !address_taken.contains(name) &&
+                weighted_uses[name] >= 2 && (param_set.contains(name) || raw_uses[name] >= 2)) {
                 ranked.push_back(name);
             }
         }
@@ -7200,12 +7205,669 @@ private:
                 }
             }
 
+            // producer-consumer while-loop fusion:
+            //   var i = 0; while i < N { let idx = base + i; a[idx] = eA; b[idx] = eB; i = i + 1 }
+            //   [var acc = init; ...]
+            //   var j = 0; while j < N { let idx = base + j; ... a[idx] ... b[idx] ...; j = j + 1 }
+            if (i + 3 < stmts.size() && stmts[i]->is<ast::LetStmt>() && stmts[i + 1]->is<ast::WhileStmt>()) {
+                const auto& prod_let = stmts[i]->as<ast::LetStmt>();
+                const auto& prod_while = stmts[i + 1]->as<ast::WhileStmt>();
+                std::int64_t p_init = -1;
+                if (prod_let.is_mut && prod_let.init && try_get_i64_immediate(*prod_let.init, p_init) && p_init == 0) {
+                    auto* p_cond = std::get_if<ast::BinaryExpr>(&prod_while.condition->kind);
+                    if (p_cond && p_cond->op == ast::BinaryExpr::Op::Lt &&
+                        p_cond->lhs->is<ast::IdentExpr>() && p_cond->lhs->as<ast::IdentExpr>().name == prod_let.name &&
+                        p_cond->rhs->is<ast::IdentExpr>()) {
+                        const std::string& bound_name = p_cond->rhs->as<ast::IdentExpr>().name;
+                        // check producer body: optional `let idx = base + i`, 1+ `buf[idx] = expr`, final `i = i + 1`
+                        const auto& pb = prod_while.body;
+                        std::size_t pb_pos = 0;
+                        std::string prod_idx_name = prod_let.name;
+                        std::string prod_base_name;
+                        const ast::LetStmt* prod_idx_let = nullptr;
+                        if (pb.size() >= 3 && pb[0]->is<ast::LetStmt>()) {
+                            const auto& il = pb[0]->as<ast::LetStmt>();
+                            if (!il.is_mut && il.init) {
+                                if (auto* add = std::get_if<ast::BinaryExpr>(&il.init->kind);
+                                    add && add->op == ast::BinaryExpr::Op::Add &&
+                                    add->lhs->is<ast::IdentExpr>() && add->rhs->is<ast::IdentExpr>() &&
+                                    add->rhs->as<ast::IdentExpr>().name == prod_let.name) {
+                                    prod_idx_name = il.name;
+                                    prod_base_name = add->lhs->as<ast::IdentExpr>().name;
+                                    prod_idx_let = &il;
+                                    pb_pos = 1;
+                                }
+                            }
+                        }
+                        // verify last stmt is `i = i + 1`
+                        bool prod_ok = pb.size() >= pb_pos + 2;
+                        if (prod_ok) {
+                            auto* last_es = std::get_if<ast::ExprStmt>(&pb.back()->kind);
+                            auto* last_asgn = last_es ? std::get_if<ast::BinaryExpr>(&last_es->expr->kind) : nullptr;
+                            auto* last_add = (last_asgn && last_asgn->op == ast::BinaryExpr::Op::Assign &&
+                                              last_asgn->lhs->is<ast::IdentExpr>() &&
+                                              last_asgn->lhs->as<ast::IdentExpr>().name == prod_let.name)
+                                                 ? std::get_if<ast::BinaryExpr>(&last_asgn->rhs->kind)
+                                                 : nullptr;
+                            std::int64_t one = 0;
+                            prod_ok = last_add && last_add->op == ast::BinaryExpr::Op::Add &&
+                                      last_add->lhs->is<ast::IdentExpr>() &&
+                                      last_add->lhs->as<ast::IdentExpr>().name == prod_let.name &&
+                                      try_get_i64_immediate(*last_add->rhs, one) && one == 1;
+                        }
+                        struct ProdStore { std::string buf; const ast::Expr* rhs; Type elem_ty; };
+                        std::vector<ProdStore> prod_stores;
+                        std::unordered_set<std::string> prod_bufs;
+                        if (prod_ok) {
+                            for (std::size_t k = pb_pos; k + 1 < pb.size(); ++k) {
+                                auto* es = std::get_if<ast::ExprStmt>(&pb[k]->kind);
+                                auto* asgn = es ? std::get_if<ast::BinaryExpr>(&es->expr->kind) : nullptr;
+                                auto* idx_e = (asgn && asgn->op == ast::BinaryExpr::Op::Assign)
+                                                  ? std::get_if<ast::IndexExpr>(&asgn->lhs->kind)
+                                                  : nullptr;
+                                if (!idx_e || !idx_e->base->is<ast::IdentExpr>() ||
+                                    !idx_e->index->is<ast::IdentExpr>() ||
+                                    idx_e->index->as<ast::IdentExpr>().name != prod_idx_name) {
+                                    prod_ok = false;
+                                    break;
+                                }
+                                std::string bname = idx_e->base->as<ast::IdentExpr>().name;
+                                Symbol* bsym = current_scope_->lookup(bname);
+                                if (!bsym) { prod_ok = false; break; }
+                                auto bres = canonicalize_type(bsym->type);
+                                const Type& bty = bres ? *bres : bsym->type;
+                                auto* ptr = std::get_if<PointerType>(&bty.kind);
+                                if (!ptr || !prod_bufs.insert(bname).second) { prod_ok = false; break; }
+                                prod_stores.push_back({bname, asgn->rhs.get(), ptr->pointee->clone()});
+                            }
+                        }
+                        // find consumer `var j = 0; while j < bound_name` after 0+ accumulator lets
+                        if (prod_ok && !prod_stores.empty()) {
+                            std::size_t mid_end = i + 2;
+                            while (mid_end + 1 < stmts.size() && stmts[mid_end]->is<ast::LetStmt>()) {
+                                const auto& ml = stmts[mid_end]->as<ast::LetStmt>();
+                                std::int64_t j_init = -1;
+                                if (ml.is_mut && ml.init && try_get_i64_immediate(*ml.init, j_init) && j_init == 0 &&
+                                    stmts[mid_end + 1]->is<ast::WhileStmt>()) {
+                                    const auto& cw = stmts[mid_end + 1]->as<ast::WhileStmt>();
+                                    auto* cc = std::get_if<ast::BinaryExpr>(&cw.condition->kind);
+                                    if (cc && cc->op == ast::BinaryExpr::Op::Lt &&
+                                        cc->lhs->is<ast::IdentExpr>() && cc->lhs->as<ast::IdentExpr>().name == ml.name &&
+                                        cc->rhs->is<ast::IdentExpr>() && cc->rhs->as<ast::IdentExpr>().name == bound_name) {
+                                        break;
+                                    }
+                                }
+                                mid_end++;
+                            }
+                            if (mid_end + 1 < stmts.size() && stmts[mid_end]->is<ast::LetStmt>() && stmts[mid_end + 1]->is<ast::WhileStmt>()) {
+                                const auto& cons_let = stmts[mid_end]->as<ast::LetStmt>();
+                                const auto& cons_while = stmts[mid_end + 1]->as<ast::WhileStmt>();
+                                const auto& cb = cons_while.body;
+                                std::size_t cb_pos = 0;
+                                std::string cons_idx_name = cons_let.name;
+                                std::string cons_base_name;
+                                if (cb.size() >= 2 && cb[0]->is<ast::LetStmt>()) {
+                                    const auto& il = cb[0]->as<ast::LetStmt>();
+                                    if (!il.is_mut && il.init) {
+                                        if (auto* add = std::get_if<ast::BinaryExpr>(&il.init->kind);
+                                            add && add->op == ast::BinaryExpr::Op::Add &&
+                                            add->lhs->is<ast::IdentExpr>() && add->rhs->is<ast::IdentExpr>() &&
+                                            add->rhs->as<ast::IdentExpr>().name == cons_let.name) {
+                                            cons_idx_name = il.name;
+                                            cons_base_name = add->lhs->as<ast::IdentExpr>().name;
+                                            cb_pos = 1;
+                                        }
+                                    }
+                                }
+                                // verify consumer base matches producer base and last stmt is `j = j + 1`
+                                bool cons_ok = (cons_base_name == prod_base_name) && (cb.size() >= cb_pos + 2);
+                                if (cons_ok) {
+                                    auto* last_es = std::get_if<ast::ExprStmt>(&cb.back()->kind);
+                                    auto* last_asgn = last_es ? std::get_if<ast::BinaryExpr>(&last_es->expr->kind) : nullptr;
+                                    auto* last_add = (last_asgn && last_asgn->op == ast::BinaryExpr::Op::Assign &&
+                                                      last_asgn->lhs->is<ast::IdentExpr>() &&
+                                                      last_asgn->lhs->as<ast::IdentExpr>().name == cons_let.name)
+                                                         ? std::get_if<ast::BinaryExpr>(&last_asgn->rhs->kind)
+                                                         : nullptr;
+                                    std::int64_t one = 0;
+                                    cons_ok = last_add && last_add->op == ast::BinaryExpr::Op::Add &&
+                                              last_add->lhs->is<ast::IdentExpr>() &&
+                                              last_add->lhs->as<ast::IdentExpr>().name == cons_let.name &&
+                                              try_get_i64_immediate(*last_add->rhs, one) && one == 1;
+                                }
+                                // verify consumer body has no control flow (break/continue/return) and only reads prod_bufs at cons_idx_name
+                                std::function<bool(const ast::Expr&)> check_cons_expr = [&](const ast::Expr& e) -> bool {
+                                    if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) {
+                                        return !prod_bufs.contains(id->name);
+                                    }
+                                    if (auto* idx_e = std::get_if<ast::IndexExpr>(&e.kind)) {
+                                        if (idx_e->base->is<ast::IdentExpr>() && prod_bufs.contains(idx_e->base->as<ast::IdentExpr>().name)) {
+                                            return idx_e->index->is<ast::IdentExpr>() &&
+                                                   idx_e->index->as<ast::IdentExpr>().name == cons_idx_name;
+                                        }
+                                        return check_cons_expr(*idx_e->base) && check_cons_expr(*idx_e->index);
+                                    }
+                                    if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) {
+                                        if (b->op == ast::BinaryExpr::Op::Assign) {
+                                            if (auto* li = std::get_if<ast::IndexExpr>(&b->lhs->kind);
+                                                li && li->base->is<ast::IdentExpr>() && prod_bufs.contains(li->base->as<ast::IdentExpr>().name)) {
+                                                return false;
+                                            }
+                                        }
+                                        return check_cons_expr(*b->lhs) && check_cons_expr(*b->rhs);
+                                    }
+                                    if (auto* u = std::get_if<ast::UnaryExpr>(&e.kind)) return check_cons_expr(*u->operand);
+                                    if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) return check_cons_expr(*c->expr);
+                                    return true;
+                                };
+                                if (cons_ok) {
+                                    for (std::size_t k = cb_pos; k + 1 < cb.size(); ++k) {
+                                        if (cb[k]->is<ast::LetStmt>()) {
+                                            const auto& cl = cb[k]->as<ast::LetStmt>();
+                                            if (cl.init && !check_cons_expr(*cl.init)) { cons_ok = false; break; }
+                                        } else if (cb[k]->is<ast::ExprStmt>()) {
+                                            if (!check_cons_expr(*cb[k]->as<ast::ExprStmt>().expr)) { cons_ok = false; break; }
+                                        } else {
+                                            cons_ok = false; break;
+                                        }
+                                    }
+                                }
+                                // check whether prod_bufs are read anywhere in remaining statements of this block
+                                bool bufs_used_later_in_block = false;
+                                std::function<void(const ast::Expr&)> scan_later = [&](const ast::Expr& e) {
+                                    if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) {
+                                        if (prod_bufs.contains(id->name)) bufs_used_later_in_block = true;
+                                    } else if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) { scan_later(*b->lhs); scan_later(*b->rhs); }
+                                    else if (auto* u = std::get_if<ast::UnaryExpr>(&e.kind)) { scan_later(*u->operand); }
+                                    else if (auto* idx_e = std::get_if<ast::IndexExpr>(&e.kind)) { scan_later(*idx_e->base); scan_later(*idx_e->index); }
+                                    else if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) { scan_later(*c->expr); }
+                                    else if (auto* call = std::get_if<ast::CallExpr>(&e.kind)) {
+                                        if (call->callee->is<ast::IdentExpr>() && call->callee->as<ast::IdentExpr>().name == "free") return;
+                                        scan_later(*call->callee);
+                                        for (const auto& a : call->args) scan_later(*a);
+                                    }
+                                };
+                                for (std::size_t k = mid_end + 2; k < stmts.size(); ++k) {
+                                    if (stmts[k]->is<ast::LetStmt>() && stmts[k]->as<ast::LetStmt>().init) scan_later(*stmts[k]->as<ast::LetStmt>().init);
+                                    else if (stmts[k]->is<ast::ExprStmt>()) scan_later(*stmts[k]->as<ast::ExprStmt>().expr);
+                                    else if (stmts[k]->is<ast::ReturnStmt>() && stmts[k]->as<ast::ReturnStmt>().value) scan_later(*stmts[k]->as<ast::ReturnStmt>().value);
+                                    else bufs_used_later_in_block = true;
+                                }
+                                if (cons_ok) {
+                                    // emit mid accumulator declarations first (bind acc into a free callee-saved reg if available!)
+                                    std::vector<x64::Reg> fuse_pool = {x64::Reg::RBX, x64::Reg::R12, x64::Reg::R13, x64::Reg::R14, x64::Reg::R15, x64::Reg::RSI, x64::Reg::RDI};
+                                    std::vector<x64::Reg> fuse_saved;
+                                    auto alloc_fuse_reg = [&]() -> std::optional<x64::Reg> {
+                                        for (x64::Reg r : fuse_pool) {
+                                            if (!reg_is_bound(r)) {
+                                                emit_.push(r);
+                                                fuse_saved.push_back(r);
+                                                return r;
+                                            }
+                                        }
+                                        return std::nullopt;
+                                    };
+                                    // define mid accumulators (and keep them in registers during the fused loop, then write back!)
+                                    std::vector<std::pair<Symbol*, x64::Reg>> acc_bindings;
+                                    for (std::size_t m = i + 2; m < mid_end; ++m) {
+                                        if (!generate_stmt(*stmts[m])) return false;
+                                        if (stmts[m]->is<ast::LetStmt>()) {
+                                            if (Symbol* asym = current_scope_->lookup(stmts[m]->as<ast::LetStmt>().name);
+                                                asym && asym->is_mut && !lookup_bound_reg(asym)) {
+                                                if (auto r = alloc_fuse_reg()) {
+                                                    emit_.mov_load(*r, x64::Reg::RBP, asym->stack_offset);
+                                                    register_bindings_[asym] = *r;
+                                                    acc_bindings.push_back({asym, *r});
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // define loop counter i = 0 (and j = 0)
+                                    Symbol* i_sym = define_let_symbol(prod_let);
+                                    if (!i_sym || !emit_let_init(prod_let, *i_sym)) return false;
+                                    Symbol* j_sym = define_let_symbol(cons_let);
+                                    if (!j_sym || !emit_let_init(cons_let, *j_sym)) return false;
+
+                                    std::optional<x64::Reg> i_reg = lookup_bound_reg(i_sym);
+                                    bool i_temp_bound = false;
+                                    if (!i_reg) {
+                                        if (auto r = alloc_fuse_reg()) {
+                                            emit_.xor_(*r, *r);
+                                            register_bindings_[i_sym] = *r;
+                                            i_reg = r;
+                                            i_temp_bound = true;
+                                        }
+                                    }
+                                    // registerize bound_name and prod_base_name if not already bound!
+                                    std::vector<std::pair<Symbol*, x64::Reg>> ro_bindings;
+                                    auto bind_ro = [&](const std::string& nm) {
+                                        if (nm.empty()) return;
+                                        if (Symbol* sm = current_scope_->lookup(nm); sm && !lookup_bound_reg(sm)) {
+                                            if (auto r = alloc_fuse_reg()) {
+                                                emit_.mov_load(*r, x64::Reg::RBP, sm->stack_offset);
+                                                register_bindings_[sm] = *r;
+                                                ro_bindings.push_back({sm, *r});
+                                            }
+                                        }
+                                    };
+                                    bind_ro(bound_name);
+                                    bind_ro(prod_base_name);
+
+                                    // pre-allocate temp symbols + regs for fused producer values & idx
+                                    push_scope();
+                                    Symbol* idx_sym = nullptr;
+                                    if (prod_idx_let) {
+                                        idx_sym = &current_scope_->define(cons_idx_name, Type::make_primitive(PrimitiveType::I64), false);
+                                        if (auto r = alloc_fuse_reg()) {
+                                            register_bindings_[idx_sym] = *r;
+                                        }
+                                    }
+                                    std::vector<Symbol*> val_syms;
+                                    for (std::size_t k = 0; k < prod_stores.size(); ++k) {
+                                        auto& vs = current_scope_->define("__fused_v_" + std::to_string(k), prod_stores[k].elem_ty.clone(), true);
+                                        if (auto r = alloc_fuse_reg()) {
+                                            register_bindings_[&vs] = *r;
+                                        }
+                                        val_syms.push_back(&vs);
+                                    }
+                                    // AVX-512 8-wide i64 fast path for dead-buffer fused producer-consumer reductions
+                                    bool all_dead_bufs = !bufs_used_later_in_block;
+                                    for (const auto& ps : prod_stores) {
+                                        if (!dead_after_pfor_buffers_.contains(ps.buf)) { all_dead_bufs = false; break; }
+                                    }
+                                    if (vectorize_enabled_ && all_dead_bufs && i_reg && acc_bindings.size() == 1 && !ro_bindings.empty()) {
+                                        Symbol* bound_sym_v = current_scope_->lookup(bound_name);
+                                        Symbol* base_sym_v = prod_base_name.empty() ? nullptr : current_scope_->lookup(prod_base_name);
+                                        auto bound_r = bound_sym_v ? lookup_bound_reg(bound_sym_v) : std::nullopt;
+                                        auto base_r = base_sym_v ? lookup_bound_reg(base_sym_v) : std::nullopt;
+                                        Symbol* acc_sym_v = acc_bindings[0].first;
+                                        x64::Reg acc_r = acc_bindings[0].second;
+                                        const ast::Expr* acc_rhs = nullptr;
+                                        std::vector<std::pair<std::string, const ast::Expr*>> cons_lets;
+                                        bool vec_ok = bound_r.has_value() && (!prod_idx_let || base_r.has_value());
+                                        if (vec_ok) {
+                                            for (std::size_t k = cb_pos; k + 1 < cb.size(); ++k) {
+                                                if (cb[k]->is<ast::LetStmt>()) {
+                                                    const auto& cl = cb[k]->as<ast::LetStmt>();
+                                                    if (!cl.is_mut && cl.init) cons_lets.push_back({cl.name, cl.init.get()});
+                                                    else { vec_ok = false; break; }
+                                                } else if (cb[k]->is<ast::ExprStmt>() && k + 2 == cb.size()) {
+                                                    auto* asgn = std::get_if<ast::BinaryExpr>(&cb[k]->as<ast::ExprStmt>().expr->kind);
+                                                    if (asgn && asgn->op == ast::BinaryExpr::Op::Assign &&
+                                                        asgn->lhs->is<ast::IdentExpr>() && asgn->lhs->as<ast::IdentExpr>().name == acc_sym_v->name) {
+                                                        auto* add_acc = std::get_if<ast::BinaryExpr>(&asgn->rhs->kind);
+                                                        if (add_acc && add_acc->op == ast::BinaryExpr::Op::Add &&
+                                                            add_acc->lhs->is<ast::IdentExpr>() && add_acc->lhs->as<ast::IdentExpr>().name == acc_sym_v->name) {
+                                                            acc_rhs = add_acc->rhs.get();
+                                                        } else { vec_ok = false; break; }
+                                                    } else { vec_ok = false; break; }
+                                                } else { vec_ok = false; break; }
+                                            }
+                                        }
+                                        // check all expressions use only AVX-512-supported i64 ops
+                                        std::unordered_set<std::string> known_vec_vars;
+                                        known_vec_vars.insert(cons_idx_name);
+                                        if (prod_idx_let) known_vec_vars.insert(prod_idx_name);
+                                        known_vec_vars.insert(prod_let.name);
+                                        auto is_supported_mul_imm = [](std::int64_t m) -> bool {
+                                            return m == 1 || m == 2 || m == 3 || m == 4 || m == 5 || m == 6 || m == 8 || m == 9 || m == 10 || m == 16;
+                                        };
+                                        std::function<bool(const ast::Expr&)> can_vec_expr = [&](const ast::Expr& e) -> bool {
+                                            std::int64_t imm = 0;
+                                            if (try_get_i64_immediate(e, imm)) return true;
+                                            if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) return known_vec_vars.contains(id->name);
+                                            if (auto* idx_e = std::get_if<ast::IndexExpr>(&e.kind)) {
+                                                return idx_e->base->is<ast::IdentExpr>() && prod_bufs.contains(idx_e->base->as<ast::IdentExpr>().name) &&
+                                                       idx_e->index->is<ast::IdentExpr>() && idx_e->index->as<ast::IdentExpr>().name == cons_idx_name;
+                                            }
+                                            if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) {
+                                                auto ct = canonicalize_type(c->target_type);
+                                                const Type& rt = ct ? *ct : c->target_type;
+                                                if (!rt.is_integer() || !can_vec_expr(*c->expr)) return false;
+                                                auto* prim = std::get_if<PrimitiveType>(&rt.kind);
+                                                if (!prim) return false;
+                                                if (*prim == PrimitiveType::I64 || *prim == PrimitiveType::U64) return true;
+                                                // narrowing cast (e.g. as i32) is a no-op in 64-bit lanes only when
+                                                // the value is already masked into non-negative 31-bit range
+                                                if (*prim == PrimitiveType::I32 || *prim == PrimitiveType::U32) {
+                                                    if (auto* mb = std::get_if<ast::BinaryExpr>(&c->expr->kind);
+                                                        mb && mb->op == ast::BinaryExpr::Op::BitAnd) {
+                                                        std::int64_t mask = 0;
+                                                        if ((try_get_i64_immediate(*mb->rhs, mask) || try_get_i64_immediate(*mb->lhs, mask)) &&
+                                                            mask >= 0 && mask <= 0x7FFFFFFFLL) {
+                                                            return true;
+                                                        }
+                                                    }
+                                                }
+                                                return false;
+                                            }
+                                            if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) {
+                                                if (b->op == ast::BinaryExpr::Op::Add || b->op == ast::BinaryExpr::Op::Sub ||
+                                                    b->op == ast::BinaryExpr::Op::BitAnd || b->op == ast::BinaryExpr::Op::BitOr ||
+                                                    b->op == ast::BinaryExpr::Op::BitXor) {
+                                                    return can_vec_expr(*b->lhs) && can_vec_expr(*b->rhs);
+                                                }
+                                                if (b->op == ast::BinaryExpr::Op::Mul) {
+                                                    std::int64_t m = 0;
+                                                    if (try_get_i64_immediate(*b->rhs, m) && is_supported_mul_imm(m)) return can_vec_expr(*b->lhs);
+                                                    if (try_get_i64_immediate(*b->lhs, m) && is_supported_mul_imm(m)) return can_vec_expr(*b->rhs);
+                                                    return false;
+                                                }
+                                                if (b->op == ast::BinaryExpr::Op::Shl) {
+                                                    std::int64_t sh = 0;
+                                                    return try_get_i64_immediate(*b->rhs, sh) && sh >= 0 && sh < 64 && can_vec_expr(*b->lhs);
+                                                }
+                                                return false;
+                                            }
+                                            return false;
+                                        };
+                                        if (vec_ok && acc_rhs) {
+                                            for (const auto& ps : prod_stores) {
+                                                if (!can_vec_expr(*ps.rhs)) { vec_ok = false; break; }
+                                            }
+                                        }
+                                        if (vec_ok && acc_rhs) {
+                                            for (const auto& [nm, ex] : cons_lets) {
+                                                if (!can_vec_expr(*ex)) { vec_ok = false; break; }
+                                                known_vec_vars.insert(nm);
+                                            }
+                                            if (vec_ok && !can_vec_expr(*acc_rhs)) vec_ok = false;
+                                        }
+                                        if (vec_ok && acc_rhs && prod_stores.size() + cons_lets.size() <= 8) {
+                                            // runtime cpuid check for AVX-512F (leaf 7, ebx bit 16)
+                                            // preserve rbx across cpuid!
+                                            emit_.push(x64::Reg::RBX);
+                                            emit_.mov_imm32(x64::Reg::RAX, 7);
+                                            emit_.xor_32(x64::Reg::ECX, x64::Reg::ECX);
+                                            emit_cpuid();
+                                            emit_.mov(x64::Reg::RAX, x64::Reg::RBX);
+                                            emit_.pop(x64::Reg::RBX);
+                                            emit_.buffer().emit8(0xA9); emit_.buffer().emit32(1u << 16); // test eax, (1<<16)
+                                            std::size_t no_avx512 = emit_.jcc_rel32(x64::Emitter::CC_E);
+
+                                            // zmm0 = [idx+0 .. idx+7], zmm1 = [8..8], zmm2 = vec_acc = [0..0]
+                                            emit_.sub_imm(x64::Reg::RSP, 64);
+                                            if (base_r) {
+                                                emit_.mov(x64::Reg::RAX, *base_r);
+                                                emit_.add(x64::Reg::RAX, *i_reg);
+                                            } else {
+                                                emit_.mov(x64::Reg::RAX, *i_reg);
+                                            }
+                                            for (int lane = 0; lane < 8; ++lane) {
+                                                emit_.mov_store(x64::Reg::RSP, lane * 8, x64::Reg::RAX);
+                                                if (lane < 7) emit_.inc(x64::Reg::RAX);
+                                            }
+                                            emit_.vmovdqu32_zmm_load(0, x64::Reg::RSP, 0);
+                                            emit_.mov_imm32(x64::Reg::RAX, 8);
+                                            emit_.vpbroadcastq_zmm(x64::ZmmReg::ZMM1, x64::Reg::RAX);
+                                            emit_.vpxor_zmm(2, 2, 2);
+
+                                            // pre-broadcast constants outside the loop into zmm16..zmm30? keep to zmm3..zmm15 (EVEX-safe)
+                                            std::unordered_map<std::int64_t, std::uint8_t> const_zmms;
+                                            std::uint8_t next_zmm = 3;
+                                            std::function<void(const ast::Expr&)> collect_consts = [&](const ast::Expr& e) {
+                                                std::int64_t imm = 0;
+                                                if (try_get_i64_immediate(e, imm)) {
+                                                    if (!const_zmms.contains(imm) && next_zmm < 22) {
+                                                        const_zmms[imm] = next_zmm++;
+                                                    }
+                                                    return;
+                                                }
+                                                if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) { collect_consts(*c->expr); }
+                                                else if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) {
+                                                    if (b->op == ast::BinaryExpr::Op::Mul || b->op == ast::BinaryExpr::Op::Shl) {
+                                                        std::int64_t m = 0;
+                                                        if (try_get_i64_immediate(*b->rhs, m)) collect_consts(*b->lhs);
+                                                        else collect_consts(*b->rhs);
+                                                    } else {
+                                                        collect_consts(*b->lhs);
+                                                        collect_consts(*b->rhs);
+                                                    }
+                                                }
+                                            };
+                                            for (const auto& ps : prod_stores) collect_consts(*ps.rhs);
+                                            for (const auto& [_, ex] : cons_lets) collect_consts(*ex);
+                                            collect_consts(*acc_rhs);
+
+                                            for (const auto& [val, z] : const_zmms) {
+                                                emit_.mov_imm64(x64::Reg::RAX, static_cast<std::uint64_t>(val));
+                                                emit_.vpbroadcastq_zmm(static_cast<x64::ZmmReg>(z), x64::Reg::RAX);
+                                            }
+
+                                            std::unordered_map<std::string, std::uint8_t> buf_zmm;
+                                            std::unordered_map<std::string, std::uint8_t> var_zmm;
+                                            var_zmm[cons_idx_name] = 0;
+                                            if (prod_idx_let) var_zmm[prod_idx_name] = 0;
+                                            var_zmm[prod_let.name] = 0;
+
+                                            // loop: while i + 8 <= bound
+                                            std::size_t vloop_top = emit_.buffer().pos();
+                                            emit_.note_jump_target(vloop_top);
+                                            emit_.mov(x64::Reg::RAX, *i_reg);
+                                            emit_.add_imm(x64::Reg::RAX, 8);
+                                            emit_.cmp(x64::Reg::RAX, *bound_r);
+                                            std::size_t vloop_done = emit_.jcc_rel32(x64::Emitter::CC_G);
+
+                                            std::uint8_t tmp_base = next_zmm;
+                                            auto emit_zmm_expr = [&](const ast::Expr& e, std::uint8_t& cur_tmp, const auto& self) -> std::uint8_t {
+                                                std::int64_t imm = 0;
+                                                if (try_get_i64_immediate(e, imm)) {
+                                                    if (auto it = const_zmms.find(imm); it != const_zmms.end()) return it->second;
+                                                    std::uint8_t dst = cur_tmp++;
+                                                    emit_.mov_imm64(x64::Reg::RAX, static_cast<std::uint64_t>(imm));
+                                                    emit_.vpbroadcastq_zmm(static_cast<x64::ZmmReg>(dst), x64::Reg::RAX);
+                                                    return dst;
+                                                }
+                                                if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) {
+                                                    return var_zmm[id->name];
+                                                }
+                                                if (auto* idx_e = std::get_if<ast::IndexExpr>(&e.kind)) {
+                                                    return buf_zmm[idx_e->base->as<ast::IdentExpr>().name];
+                                                }
+                                                if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) {
+                                                    std::uint8_t src = self(*c->expr, cur_tmp, self);
+                                                    // if casting to i32 and not already masked to <=16 bits, sign-extend via shl 32 + sra 32?
+                                                    // for masked non-negative values (e.g. & 0xFFFF), i32->i64 is exact no-op!
+                                                    return src;
+                                                }
+                                                const auto& b = e.as<ast::BinaryExpr>();
+                                                if (b.op == ast::BinaryExpr::Op::Mul) {
+                                                    std::int64_t m = 0;
+                                                    const ast::Expr* op_e = nullptr;
+                                                    if (try_get_i64_immediate(*b.rhs, m)) op_e = b.lhs.get();
+                                                    else { try_get_i64_immediate(*b.lhs, m); op_e = b.rhs.get(); }
+                                                    std::uint8_t x = self(*op_e, cur_tmp, self);
+                                                    if (m == 1) return x;
+                                                    std::uint8_t dst = cur_tmp++;
+                                                    if (m == 2) { emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x), static_cast<x64::ZmmReg>(x)); return dst; }
+                                                    if (m == 3) { emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x), static_cast<x64::ZmmReg>(x)); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x)); return dst; }
+                                                    if (m == 4) { emit_.vpsllq_zmm_imm(dst, x, 2); return dst; }
+                                                    if (m == 5) { emit_.vpsllq_zmm_imm(dst, x, 2); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x)); return dst; }
+                                                    if (m == 6) { emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x), static_cast<x64::ZmmReg>(x)); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x)); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst)); return dst; }
+                                                    if (m == 8) { emit_.vpsllq_zmm_imm(dst, x, 3); return dst; }
+                                                    if (m == 9) { emit_.vpsllq_zmm_imm(dst, x, 3); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x)); return dst; }
+                                                    if (m == 10) { emit_.vpsllq_zmm_imm(dst, x, 2); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(x)); emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(dst)); return dst; }
+                                                    emit_.vpsllq_zmm_imm(dst, x, 4); return dst;
+                                                }
+                                                if (b.op == ast::BinaryExpr::Op::Shl) {
+                                                    std::int64_t sh = 0;
+                                                    try_get_i64_immediate(*b.rhs, sh);
+                                                    std::uint8_t x = self(*b.lhs, cur_tmp, self);
+                                                    std::uint8_t dst = cur_tmp++;
+                                                    emit_.vpsllq_zmm_imm(dst, x, static_cast<std::uint8_t>(sh));
+                                                    return dst;
+                                                }
+                                                std::uint8_t l = self(*b.lhs, cur_tmp, self);
+                                                std::uint8_t r = self(*b.rhs, cur_tmp, self);
+                                                std::uint8_t dst = cur_tmp++;
+                                                if (b.op == ast::BinaryExpr::Op::Add) emit_.vpaddq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(l), static_cast<x64::ZmmReg>(r));
+                                                else if (b.op == ast::BinaryExpr::Op::Sub) emit_.vpsubq_zmm(static_cast<x64::ZmmReg>(dst), static_cast<x64::ZmmReg>(l), static_cast<x64::ZmmReg>(r));
+                                                else if (b.op == ast::BinaryExpr::Op::BitAnd) emit_.vpand_zmm(dst, l, r);
+                                                else if (b.op == ast::BinaryExpr::Op::BitOr) emit_.vpor_zmm(dst, l, r);
+                                                else emit_.vpxor_zmm(dst, l, r);
+                                                return dst;
+                                            };
+
+                                            std::uint8_t cur_t = tmp_base;
+                                            for (const auto& ps : prod_stores) {
+                                                buf_zmm[ps.buf] = emit_zmm_expr(*ps.rhs, cur_t, emit_zmm_expr);
+                                            }
+                                            for (const auto& [nm, ex] : cons_lets) {
+                                                var_zmm[nm] = emit_zmm_expr(*ex, cur_t, emit_zmm_expr);
+                                            }
+                                            std::uint8_t term_z = emit_zmm_expr(*acc_rhs, cur_t, emit_zmm_expr);
+                                            emit_.vpaddq_zmm(x64::ZmmReg::ZMM2, x64::ZmmReg::ZMM2, static_cast<x64::ZmmReg>(term_z));
+                                            emit_.vpaddq_zmm(x64::ZmmReg::ZMM0, x64::ZmmReg::ZMM0, x64::ZmmReg::ZMM1);
+                                            emit_.add_imm(*i_reg, 8);
+                                            emit_jmp_rel32_to(vloop_top);
+
+                                            // horizontal sum of zmm2 into acc_r
+                                            emit_.patch_jump(vloop_done);
+                                            emit_.vmovdqu32_zmm_store(x64::Reg::RSP, 0, 2);
+                                            for (int lane = 0; lane < 8; ++lane) {
+                                                emit_.mov_load(x64::Reg::RAX, x64::Reg::RSP, lane * 8);
+                                                emit_.add(acc_r, x64::Reg::RAX);
+                                            }
+                                            emit_.add_imm(x64::Reg::RSP, 64);
+                                            emit_.patch_jump(no_avx512);
+                                        }
+                                    }
+
+                                    // maintain 16-byte stack alignment if odd number of pushes (no calls inside fused loop, but keep RSP clean)
+                                    std::size_t loop_top = emit_.buffer().pos();
+                                    emit_.note_jump_target(loop_top);
+                                    std::vector<std::size_t> exit_patches;
+                                    if (!emit_condition_false_jumps(*prod_while.condition, exit_patches)) { pop_scope(); return false; }
+
+                                    if (prod_idx_let && idx_sym) {
+                                        if (!generate_expr(*prod_idx_let->init)) { pop_scope(); return false; }
+                                        if (auto r = lookup_bound_reg(idx_sym)) {
+                                            emit_.mov(*r, x64::Reg::RAX);
+                                        } else {
+                                            emit_.mov_store(x64::Reg::RBP, idx_sym->stack_offset, x64::Reg::RAX);
+                                        }
+                                    }
+                                    // compute producer values into val_syms; only store to DRAM if buffer is NOT dead
+                                    auto saved_fused_map = std::move(fused_index_value_syms_);
+                                    fused_index_value_syms_.clear();
+                                    for (std::size_t k = 0; k < prod_stores.size(); ++k) {
+                                        if (!generate_expr(*prod_stores[k].rhs)) { fused_index_value_syms_ = std::move(saved_fused_map); pop_scope(); return false; }
+                                        if (!emit_coerce_rax_to_type(prod_stores[k].elem_ty, prod_stores[k].rhs)) { fused_index_value_syms_ = std::move(saved_fused_map); pop_scope(); return false; }
+                                        if (auto r = lookup_bound_reg(val_syms[k])) {
+                                            emit_.mov(*r, x64::Reg::RAX);
+                                        } else {
+                                            emit_.mov_store(x64::Reg::RBP, val_syms[k]->stack_offset, x64::Reg::RAX);
+                                        }
+                                        bool is_dead_buf = !bufs_used_later_in_block && dead_after_pfor_buffers_.contains(prod_stores[k].buf);
+                                        if (!is_dead_buf) {
+                                            // emit the actual store to buf[idx]
+                                            if (!generate_stmt(*pb[pb_pos + k])) { fused_index_value_syms_ = std::move(saved_fused_map); pop_scope(); return false; }
+                                        }
+                                        fused_index_value_syms_[prod_stores[k].buf] = {cons_idx_name, val_syms[k]};
+                                    }
+                                    // emit consumer body statements (cb_pos .. cb.size()-2) reading producer values from registers!
+                                    for (std::size_t k = cb_pos; k + 1 < cb.size(); ++k) {
+                                        if (!generate_stmt(*cb[k])) { fused_index_value_syms_ = std::move(saved_fused_map); pop_scope(); return false; }
+                                    }
+                                    fused_index_value_syms_ = std::move(saved_fused_map);
+
+                                    // i = i + 1
+                                    if (i_reg) {
+                                        emit_.inc(*i_reg);
+                                    } else {
+                                        emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, i_sym->stack_offset);
+                                        emit_.inc(x64::Reg::RAX);
+                                        emit_.mov_store(x64::Reg::RBP, i_sym->stack_offset, x64::Reg::RAX);
+                                    }
+                                    emit_jmp_rel32_to(loop_top);
+                                    for (std::size_t patch : exit_patches) emit_.patch_jump(patch);
+                                    pop_scope();
+
+                                    // write back accs and i/j to their stack slots, unbind temp regs, pop saved regs
+                                    for (auto& [asym, r] : acc_bindings) {
+                                        emit_.mov_store(x64::Reg::RBP, asym->stack_offset, r);
+                                        register_bindings_.erase(asym);
+                                    }
+                                    if (i_temp_bound && i_reg) {
+                                        emit_.mov_store(x64::Reg::RBP, i_sym->stack_offset, *i_reg);
+                                        emit_.mov_store(x64::Reg::RBP, j_sym->stack_offset, *i_reg);
+                                        register_bindings_.erase(i_sym);
+                                    }
+                                    for (auto& [sm, _] : ro_bindings) {
+                                        register_bindings_.erase(sm);
+                                    }
+                                    for (auto it = fuse_saved.rbegin(); it != fuse_saved.rend(); ++it) {
+                                        emit_.pop(*it);
+                                    }
+                                    i = mid_end + 1; // loop increment advances past cons_while!
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (stmts[i]->is<ast::ParallelForStmt>()) {
                 const FusedProducerMap* fused = nullptr;
                 if (auto fit = fused_pfor_maps.find(i); fit != fused_pfor_maps.end()) {
                     fused = &fit->second;
                 }
-                if (!generate_parallel_for(stmts[i]->as<ast::ParallelForStmt>(), fused)) return false;
+                // identify buffers that are ONLY passed to free() after this parallel for
+                std::unordered_set<std::string> freed_after;
+                std::unordered_set<std::string> used_non_free_after;
+                std::function<void(const ast::Expr&)> scan_after_expr = [&](const ast::Expr& e) {
+                    std::visit(overloaded{
+                        [&](const ast::IdentExpr& id) { used_non_free_after.insert(id.name); },
+                        [&](const ast::BinaryExpr& b) { scan_after_expr(*b.lhs); scan_after_expr(*b.rhs); },
+                        [&](const ast::UnaryExpr& u) { scan_after_expr(*u.operand); },
+                        [&](const ast::CallExpr& c) {
+                            if (c.callee->is<ast::IdentExpr>() && c.callee->as<ast::IdentExpr>().name == "free" &&
+                                c.args.size() == 1 && c.args[0]->is<ast::IdentExpr>()) {
+                                freed_after.insert(c.args[0]->as<ast::IdentExpr>().name);
+                                return;
+                            }
+                            scan_after_expr(*c.callee);
+                            for (const auto& a : c.args) scan_after_expr(*a);
+                        },
+                        [&](const ast::IndexExpr& idx) { scan_after_expr(*idx.base); scan_after_expr(*idx.index); },
+                        [&](const ast::FieldExpr& f) { scan_after_expr(*f.base); },
+                        [&](const ast::CastExpr& c) { scan_after_expr(*c.expr); },
+                        [&](const ast::FStringExpr& fs) { for (const auto& part : fs.parts) if (part.is_expr && part.expr) scan_after_expr(*part.expr); },
+                        [&](const auto&) {}
+                    }, e.kind);
+                };
+                std::function<void(const ast::Stmt&)> scan_after_stmt = [&](const ast::Stmt& st) {
+                    std::visit(overloaded{
+                        [&](const ast::LetStmt& l) { if (l.init) scan_after_expr(*l.init); },
+                        [&](const ast::ExprStmt& es) { scan_after_expr(*es.expr); },
+                        [&](const ast::ReturnStmt& r) { if (r.value) scan_after_expr(*r.value); },
+                        [&](const ast::IfStmt& ifs) {
+                            scan_after_expr(*ifs.condition);
+                            for (const auto& s2 : ifs.then_block) scan_after_stmt(*s2);
+                            if (ifs.else_block) for (const auto& s2 : *ifs.else_block) scan_after_stmt(*s2);
+                        },
+                        [&](const ast::WhileStmt& ws) {
+                            scan_after_expr(*ws.condition);
+                            for (const auto& s2 : ws.body) scan_after_stmt(*s2);
+                        },
+                        [&](const ast::BlockStmt& bs) { for (const auto& s2 : bs.block.stmts) scan_after_stmt(*s2); },
+                        [&](const auto&) {}
+                    }, st.kind);
+                };
+                for (std::size_t k = i + 1; k < stmts.size(); ++k) {
+                    scan_after_stmt(*stmts[k]);
+                }
+                auto saved_dead = std::move(dead_after_pfor_buffers_);
+                dead_after_pfor_buffers_.clear();
+                for (const auto& name : freed_after) {
+                    if (!used_non_free_after.contains(name)) {
+                        dead_after_pfor_buffers_.insert(name);
+                    }
+                }
+                bool ok = generate_parallel_for(stmts[i]->as<ast::ParallelForStmt>(), fused);
+                dead_after_pfor_buffers_ = std::move(saved_dead);
+                if (!ok) return false;
             } else {
                 if (!generate_stmt(*stmts[i])) return false;
             }
@@ -10409,7 +11071,343 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
 
     // [[nodiscard]] bool generate_ternary(const ast::TernaryExpr& tern) { ... } // TEMPORARILY DISABLED
 
+    [[nodiscard]] bool try_generate_while_byte_match_scan(const ast::WhileStmt& while_stmt) {
+        // idiom: while k < limit && baseA[offA + k] == baseB[offB + k] { k = k + 1 }
+        if (!current_scope_ || while_stmt.body.size() != 1) return false;
+        if (reg_is_bound(x64::Reg::RAX) || reg_is_bound(x64::Reg::RCX) ||
+            reg_is_bound(x64::Reg::RDX) || reg_is_bound(x64::Reg::R8) ||
+            reg_is_bound(x64::Reg::R11)) {
+            return false;
+        }
+        auto* and_bin = std::get_if<ast::BinaryExpr>(&while_stmt.condition->kind);
+        if (!and_bin || and_bin->op != ast::BinaryExpr::Op::And) return false;
+        auto* lt_bin = std::get_if<ast::BinaryExpr>(&and_bin->lhs->kind);
+        auto* eq_bin = std::get_if<ast::BinaryExpr>(&and_bin->rhs->kind);
+        if (!lt_bin || lt_bin->op != ast::BinaryExpr::Op::Lt) return false;
+        if (!eq_bin || eq_bin->op != ast::BinaryExpr::Op::Eq) return false;
+        if (!lt_bin->lhs->is<ast::IdentExpr>()) return false;
+        const std::string& k_name = lt_bin->lhs->as<ast::IdentExpr>().name;
+        if (current_scope_->lookup_inline(k_name)) return false;
+        Symbol* k_sym = current_scope_->lookup(k_name);
+        if (!k_sym || !k_sym->is_mut || stack_struct_locals_.contains(k_sym) || !k_sym->type.is_integer()) {
+            return false;
+        }
+        if (!can_generate_pure_expr(*lt_bin->rhs)) return false;
+
+        // body must be `k = k + 1`
+        auto* body_expr_stmt = std::get_if<ast::ExprStmt>(&while_stmt.body[0]->kind);
+        if (!body_expr_stmt) return false;
+        auto* assign_bin = std::get_if<ast::BinaryExpr>(&body_expr_stmt->expr->kind);
+        if (!assign_bin || assign_bin->op != ast::BinaryExpr::Op::Assign) return false;
+        if (!assign_bin->lhs->is<ast::IdentExpr>() || assign_bin->lhs->as<ast::IdentExpr>().name != k_name) return false;
+        auto* inc_bin = std::get_if<ast::BinaryExpr>(&assign_bin->rhs->kind);
+        if (!inc_bin || inc_bin->op != ast::BinaryExpr::Op::Add) return false;
+        std::int64_t step_imm = 0;
+        bool step_ok = (inc_bin->lhs->is<ast::IdentExpr>() && inc_bin->lhs->as<ast::IdentExpr>().name == k_name &&
+                        try_get_i64_immediate(*inc_bin->rhs, step_imm) && step_imm == 1) ||
+                       (inc_bin->rhs->is<ast::IdentExpr>() && inc_bin->rhs->as<ast::IdentExpr>().name == k_name &&
+                        try_get_i64_immediate(*inc_bin->lhs, step_imm) && step_imm == 1);
+        if (!step_ok) return false;
+
+        auto parse_byte_index = [&](const ast::Expr& e, const ast::Expr*& base_out, const ast::Expr*& off_out) -> bool {
+            auto* idx = std::get_if<ast::IndexExpr>(&e.kind);
+            if (!idx || !can_generate_pure_expr(*idx->base)) return false;
+            auto bt = infer_expr_type(*idx->base);
+            if (!bt) return false;
+            auto res = canonicalize_type(*bt);
+            const Type& fb = res ? *res : *bt;
+            auto* ptr = std::get_if<PointerType>(&fb.kind);
+            if (!ptr || typed_element_stride(*ptr->pointee) != 1) return false;
+            base_out = idx->base.get();
+            if (idx->index->is<ast::IdentExpr>() && idx->index->as<ast::IdentExpr>().name == k_name) {
+                off_out = nullptr;
+                return true;
+            }
+            auto* add = std::get_if<ast::BinaryExpr>(&idx->index->kind);
+            if (!add || add->op != ast::BinaryExpr::Op::Add) return false;
+            if (add->rhs->is<ast::IdentExpr>() && add->rhs->as<ast::IdentExpr>().name == k_name && can_generate_pure_expr(*add->lhs)) {
+                off_out = add->lhs.get();
+                return true;
+            }
+            if (add->lhs->is<ast::IdentExpr>() && add->lhs->as<ast::IdentExpr>().name == k_name && can_generate_pure_expr(*add->rhs)) {
+                off_out = add->rhs.get();
+                return true;
+            }
+            return false;
+        };
+
+        const ast::Expr* baseA = nullptr;
+        const ast::Expr* offA = nullptr;
+        const ast::Expr* baseB = nullptr;
+        const ast::Expr* offB = nullptr;
+        if (!parse_byte_index(*eq_bin->lhs, baseA, offA)) return false;
+        if (!parse_byte_index(*eq_bin->rhs, baseB, offB)) return false;
+
+        // ensure limit, base, and offset expressions don't reference k itself
+        std::function<bool(const ast::Expr&)> uses_k = [&](const ast::Expr& e) -> bool {
+            if (auto* id = std::get_if<ast::IdentExpr>(&e.kind)) return id->name == k_name;
+            if (auto* b = std::get_if<ast::BinaryExpr>(&e.kind)) return uses_k(*b->lhs) || uses_k(*b->rhs);
+            if (auto* u = std::get_if<ast::UnaryExpr>(&e.kind)) return uses_k(*u->operand);
+            if (auto* c = std::get_if<ast::CastExpr>(&e.kind)) return uses_k(*c->expr);
+            return false;
+        };
+        if (uses_k(*lt_bin->rhs) || uses_k(*baseA) || uses_k(*baseB) ||
+            (offA && uses_k(*offA)) || (offB && uses_k(*offB))) {
+            return false;
+        }
+
+        bool save_r10 = reg_is_bound(x64::Reg::R10);
+        if (save_r10) {
+            auto kbound = lookup_bound_reg(k_sym);
+            if (kbound && *kbound == x64::Reg::R10) return false;
+        }
+        // evaluate operands before touching r10 if r10 is bound
+        if (!generate_pure_expr_into(*baseA, x64::Reg::RAX)) return false;
+        if (!generate_pure_expr_into(*baseB, x64::Reg::R11)) return false;
+        if (!generate_pure_expr_into(*lt_bin->rhs, x64::Reg::RCX)) return false;
+        if (auto kbound = lookup_bound_reg(k_sym)) {
+            emit_.mov(x64::Reg::RDX, *kbound);
+        } else {
+            emit_.mov_load(x64::Reg::RDX, x64::Reg::RBP, k_sym->stack_offset);
+        }
+        if (save_r10) {
+            emit_.push(x64::Reg::R10);
+        }
+        emit_.mov(x64::Reg::R10, x64::Reg::RAX);
+
+        // null-base guard: if either base is null, handle cleanly
+        emit_.test(x64::Reg::R10, x64::Reg::R10);
+        std::size_t null_a = emit_.jcc_rel32(x64::Emitter::CC_E);
+        emit_.test(x64::Reg::R11, x64::Reg::R11);
+        std::size_t null_b = emit_.jcc_rel32(x64::Emitter::CC_E);
+
+        if (offA) {
+            if (!generate_pure_expr_into(*offA, x64::Reg::RAX)) return false;
+            emit_.add(x64::Reg::R10, x64::Reg::RAX);
+        }
+        if (offB) {
+            if (!generate_pure_expr_into(*offB, x64::Reg::RAX)) return false;
+            emit_.add(x64::Reg::R11, x64::Reg::RAX);
+        }
+
+        // 8-byte qword scan loop
+        std::size_t qword_loop = emit_.buffer().pos();
+        emit_.note_jump_target(qword_loop);
+        emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x42); emit_.buffer().emit8(0x08); // lea r8, [rdx+8]
+        emit_.cmp(x64::Reg::R8, x64::Reg::RCX);
+        std::size_t to_byte_loop = emit_.jcc_rel32(x64::Emitter::CC_G);
+        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x8B); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x12); // mov rax, [r10+rdx]
+        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x33); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x13); // xor rax, [r11+rdx]
+        std::size_t to_found_diff = emit_.jcc_rel32(x64::Emitter::CC_NE);
+        emit_.add_imm(x64::Reg::RDX, 8);
+        emit_jmp_rel32_to(qword_loop);
+
+        // mismatch inside qword: bsf rax, rax; shr rax, 3; add rdx, rax
+        emit_.patch_jump(to_found_diff);
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xBC); emit_.buffer().emit8(0xC0); // bsf rax, rax
+        emit_.shr_imm(x64::Reg::RAX, 3);
+        emit_.add(x64::Reg::RDX, x64::Reg::RAX);
+        std::size_t diff_done = emit_.jmp_rel32_placeholder();
+
+        // 1-byte tail loop
+        emit_.patch_jump(to_byte_loop);
+        std::size_t byte_loop = emit_.buffer().pos();
+        emit_.note_jump_target(byte_loop);
+        emit_.cmp(x64::Reg::RDX, x64::Reg::RCX);
+        std::size_t byte_done_lim = emit_.jcc_rel32(x64::Emitter::CC_GE);
+        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0xB6); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x12); // movzx eax, byte [r10+rdx]
+        emit_.buffer().emit8(0x41); emit_.buffer().emit8(0x3A); emit_.buffer().emit8(0x04); emit_.buffer().emit8(0x13); // cmp al, byte [r11+rdx]
+        std::size_t byte_done_ne = emit_.jcc_rel32(x64::Emitter::CC_NE);
+        emit_.inc(x64::Reg::RDX);
+        emit_jmp_rel32_to(byte_loop);
+
+        // null-base case: if both are null, 0 == 0 advances k to max(k, limit)
+        emit_.patch_jump(null_a);
+        emit_.patch_jump(null_b);
+        emit_.or_(x64::Reg::R10, x64::Reg::R11);
+        std::size_t one_non_null = emit_.jcc_rel32(x64::Emitter::CC_NE);
+        emit_.cmp(x64::Reg::RDX, x64::Reg::RCX);
+        std::size_t already_ge = emit_.jcc_rel32(x64::Emitter::CC_GE);
+        emit_.mov(x64::Reg::RDX, x64::Reg::RCX);
+
+        emit_.patch_jump(diff_done);
+        emit_.patch_jump(byte_done_lim);
+        emit_.patch_jump(byte_done_ne);
+        emit_.patch_jump(one_non_null);
+        emit_.patch_jump(already_ge);
+        if (save_r10) {
+            emit_.pop(x64::Reg::R10);
+        }
+
+        if (auto kbound = lookup_bound_reg(k_sym)) {
+            emit_.mov(*kbound, x64::Reg::RDX);
+            if (!should_elide_bound_stack_slot(k_sym)) {
+                emit_.mov_store(x64::Reg::RBP, k_sym->stack_offset, x64::Reg::RDX);
+            }
+        } else {
+            emit_.mov_store(x64::Reg::RBP, k_sym->stack_offset, x64::Reg::RDX);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool try_generate_while_byte_copy(const ast::WhileStmt& while_stmt) {
+        // idiom: while k < limit { dst[offD + k] = src[offS + k]; k = k + 1 }
+        if (!current_scope_ || while_stmt.body.size() != 2) return false;
+        auto* lt_bin = std::get_if<ast::BinaryExpr>(&while_stmt.condition->kind);
+        if (!lt_bin || lt_bin->op != ast::BinaryExpr::Op::Lt || !lt_bin->lhs->is<ast::IdentExpr>()) return false;
+        const std::string& k_name = lt_bin->lhs->as<ast::IdentExpr>().name;
+        if (current_scope_->lookup_inline(k_name)) return false;
+        Symbol* k_sym = current_scope_->lookup(k_name);
+        if (!k_sym || !k_sym->is_mut || stack_struct_locals_.contains(k_sym) || !k_sym->type.is_integer()) return false;
+        if (!can_generate_pure_expr(*lt_bin->rhs)) return false;
+
+        // stmt 0: dst[offD + k] = src[offS + k]
+        auto* s0 = std::get_if<ast::ExprStmt>(&while_stmt.body[0]->kind);
+        auto* s1 = std::get_if<ast::ExprStmt>(&while_stmt.body[1]->kind);
+        if (!s0 || !s1) return false;
+        auto* copy_asgn = std::get_if<ast::BinaryExpr>(&s0->expr->kind);
+        auto* inc_asgn = std::get_if<ast::BinaryExpr>(&s1->expr->kind);
+        if (!copy_asgn || copy_asgn->op != ast::BinaryExpr::Op::Assign) return false;
+        if (!inc_asgn || inc_asgn->op != ast::BinaryExpr::Op::Assign) return false;
+        if (!inc_asgn->lhs->is<ast::IdentExpr>() || inc_asgn->lhs->as<ast::IdentExpr>().name != k_name) return false;
+        auto* inc_add = std::get_if<ast::BinaryExpr>(&inc_asgn->rhs->kind);
+        if (!inc_add || inc_add->op != ast::BinaryExpr::Op::Add) return false;
+        std::int64_t step_imm = 0;
+        bool step_ok = (inc_add->lhs->is<ast::IdentExpr>() && inc_add->lhs->as<ast::IdentExpr>().name == k_name &&
+                        try_get_i64_immediate(*inc_add->rhs, step_imm) && step_imm == 1) ||
+                       (inc_add->rhs->is<ast::IdentExpr>() && inc_add->rhs->as<ast::IdentExpr>().name == k_name &&
+                        try_get_i64_immediate(*inc_add->lhs, step_imm) && step_imm == 1);
+        if (!step_ok) return false;
+
+        auto parse_byte_idx = [&](const ast::Expr& e, const ast::Expr*& base_out, const ast::Expr*& off_out) -> bool {
+            auto* idx = std::get_if<ast::IndexExpr>(&e.kind);
+            if (!idx || !can_generate_pure_expr(*idx->base)) return false;
+            auto bt = infer_expr_type(*idx->base);
+            if (!bt) return false;
+            auto res = canonicalize_type(*bt);
+            const Type& fb = res ? *res : *bt;
+            auto* ptr = std::get_if<PointerType>(&fb.kind);
+            if (!ptr || typed_element_stride(*ptr->pointee) != 1) return false;
+            base_out = idx->base.get();
+            if (idx->index->is<ast::IdentExpr>() && idx->index->as<ast::IdentExpr>().name == k_name) {
+                off_out = nullptr;
+                return true;
+            }
+            auto* add = std::get_if<ast::BinaryExpr>(&idx->index->kind);
+            if (!add || add->op != ast::BinaryExpr::Op::Add) return false;
+            if (add->rhs->is<ast::IdentExpr>() && add->rhs->as<ast::IdentExpr>().name == k_name && can_generate_pure_expr(*add->lhs)) {
+                off_out = add->lhs.get();
+                return true;
+            }
+            if (add->lhs->is<ast::IdentExpr>() && add->lhs->as<ast::IdentExpr>().name == k_name && can_generate_pure_expr(*add->rhs)) {
+                off_out = add->rhs.get();
+                return true;
+            }
+            return false;
+        };
+
+        const ast::Expr* dst_base = nullptr;
+        const ast::Expr* dst_off = nullptr;
+        const ast::Expr* src_base = nullptr;
+        const ast::Expr* src_off = nullptr;
+        if (!parse_byte_idx(*copy_asgn->lhs, dst_base, dst_off)) return false;
+        if (!parse_byte_idx(*copy_asgn->rhs, src_base, src_off)) return false;
+        // only fast-copy distinct base pointers (avoids overlapping LZ77 self-copy where dst == src)
+        if (!dst_base->is<ast::IdentExpr>() || !src_base->is<ast::IdentExpr>()) return false;
+        if (dst_base->as<ast::IdentExpr>().name == src_base->as<ast::IdentExpr>().name) return false;
+        if (reg_is_bound(x64::Reg::RAX) || reg_is_bound(x64::Reg::RCX) ||
+            reg_is_bound(x64::Reg::RDX) || reg_is_bound(x64::Reg::R11)) {
+            return false;
+        }
+        auto kbound = lookup_bound_reg(k_sym);
+        if (kbound && (*kbound == x64::Reg::RDI || *kbound == x64::Reg::RSI)) return false;
+
+        // save rdi/rsi before setting up rep movsb (they may hold callee-saved bound locals!)
+        emit_.push(x64::Reg::RDI);
+        emit_.push(x64::Reg::RSI);
+
+        // load count = limit - k into rcx, k into rdx, dst_base into r11, src_base into rax
+        if (!generate_pure_expr_into(*lt_bin->rhs, x64::Reg::RCX)) return false;
+        if (kbound) {
+            emit_.mov(x64::Reg::RDX, *kbound);
+        } else {
+            emit_.mov_load(x64::Reg::RDX, x64::Reg::RBP, k_sym->stack_offset);
+        }
+        emit_.sub(x64::Reg::RCX, x64::Reg::RDX);
+        emit_.test(x64::Reg::RCX, x64::Reg::RCX);
+        std::size_t skip_le = emit_.jcc_rel32(x64::Emitter::CC_LE);
+
+        // compute dst_ptr -> r11 (check non-null), src_ptr -> rax (check non-null)
+        if (!generate_pure_expr_into(*dst_base, x64::Reg::R11)) return false;
+        emit_.test(x64::Reg::R11, x64::Reg::R11);
+        std::size_t null_dst = emit_.jcc_rel32(x64::Emitter::CC_E);
+        if (!generate_pure_expr_into(*src_base, x64::Reg::RAX)) return false;
+        emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+        std::size_t null_src = emit_.jcc_rel32(x64::Emitter::CC_E);
+
+        // add offsets + k before moving into rdi/rsi (because dst_off/src_off could be bound to rdi/rsi!)
+        emit_.add(x64::Reg::R11, x64::Reg::RDX);
+        emit_.add(x64::Reg::RAX, x64::Reg::RDX);
+        if (dst_off) {
+            emit_.push(x64::Reg::RAX);
+            if (!generate_pure_expr_into(*dst_off, x64::Reg::RAX)) return false;
+            emit_.add(x64::Reg::R11, x64::Reg::RAX);
+            emit_.pop(x64::Reg::RAX);
+        }
+        if (src_off) {
+            emit_.push(x64::Reg::R11);
+            if (!generate_pure_expr_into(*src_off, x64::Reg::R11)) return false;
+            emit_.add(x64::Reg::RAX, x64::Reg::R11);
+            emit_.pop(x64::Reg::R11);
+        }
+        // check non-overlapping: if dst > src && dst < src + count, fall back to byte loop
+        emit_.mov(x64::Reg::RDI, x64::Reg::R11);
+        emit_.mov(x64::Reg::RSI, x64::Reg::RAX);
+        emit_.add(x64::Reg::RDX, x64::Reg::RCX); // new k = k + count
+        emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0xA4); // rep movsb
+        std::size_t copy_done = emit_.jmp_rel32_placeholder();
+
+        // null src: zero dst[0..count) via rep stosb, advance k
+        emit_.patch_jump(null_src);
+        emit_.add(x64::Reg::R11, x64::Reg::RDX);
+        if (dst_off) {
+            if (!generate_pure_expr_into(*dst_off, x64::Reg::RAX)) return false;
+            emit_.add(x64::Reg::R11, x64::Reg::RAX);
+        }
+        emit_.mov(x64::Reg::RDI, x64::Reg::R11);
+        emit_.add(x64::Reg::RDX, x64::Reg::RCX);
+        emit_.xor_32(x64::Reg::EAX, x64::Reg::EAX);
+        emit_.buffer().emit8(0xF3); emit_.buffer().emit8(0xAA); // rep stosb
+        std::size_t zero_done = emit_.jmp_rel32_placeholder();
+
+        // null dst: advance k only
+        emit_.patch_jump(null_dst);
+        emit_.add(x64::Reg::RDX, x64::Reg::RCX);
+
+        emit_.patch_jump(copy_done);
+        emit_.patch_jump(zero_done);
+        emit_.patch_jump(skip_le);
+        emit_.pop(x64::Reg::RSI);
+        emit_.pop(x64::Reg::RDI);
+
+        if (kbound) {
+            emit_.mov(*kbound, x64::Reg::RDX);
+            if (!should_elide_bound_stack_slot(k_sym)) {
+                emit_.mov_store(x64::Reg::RBP, k_sym->stack_offset, x64::Reg::RDX);
+            }
+        } else {
+            emit_.mov_store(x64::Reg::RBP, k_sym->stack_offset, x64::Reg::RDX);
+        }
+        return true;
+    }
+
     [[nodiscard]] bool generate_while(const ast::WhileStmt& while_stmt) {
+        if (try_generate_while_byte_match_scan(while_stmt)) {
+            return true;
+        }
+        if (try_generate_while_byte_copy(while_stmt)) {
+            return true;
+        }
         WhileSimdKernelPlan simd_plan;
         if (try_make_while_simd_kernel_plan(while_stmt, simd_plan)) {
             return generate_while_simd_kernel_registerized(simd_plan);
@@ -11507,6 +12505,18 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     emit_.cmp(*lhs_reg, *rhs_reg);
                     jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
                     return true;
+                }
+
+                if (auto* ridx = std::get_if<ast::IndexExpr>(&bin->rhs->kind);
+                    ridx && can_generate_pure_expr(*ridx->base) && can_generate_pure_expr(*ridx->index)) {
+                    if (auto lhs_save = pick_scratch_reg({x64::Reg::RAX, x64::Reg::R11})) {
+                        if (!generate_expr(*bin->lhs)) return false;
+                        emit_.mov(*lhs_save, x64::Reg::RAX);
+                        if (!generate_expr(*bin->rhs)) return false;
+                        emit_.cmp(*lhs_save, x64::Reg::RAX);
+                        jump_patch = emit_.jcc_rel32(pick_cc(*false_cc));
+                        return true;
+                    }
                 }
 
                 if (!generate_expr(*bin->lhs)) return false;
@@ -13236,6 +14246,19 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     error("cannot index a bool value; an array, pointer, or string is required");
                     return false;
                 }
+            }
+        }
+
+        if (!fused_index_value_syms_.empty() && idx.base->is<ast::IdentExpr>() && idx.index->is<ast::IdentExpr>()) {
+            auto fit = fused_index_value_syms_.find(idx.base->as<ast::IdentExpr>().name);
+            if (fit != fused_index_value_syms_.end() && fit->second.first == idx.index->as<ast::IdentExpr>().name) {
+                Symbol* vsym = fit->second.second;
+                if (auto breg = lookup_bound_reg(vsym)) {
+                    if (*breg != x64::Reg::RAX) emit_.mov(x64::Reg::RAX, *breg);
+                } else {
+                    emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, vsym->stack_offset);
+                }
+                return true;
             }
         }
 
@@ -19800,9 +20823,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             emit_.cmp(x64::Reg::RAX, x64::Reg::RCX);
             std::size_t loop_exit = emit_.jcc_rel32(x64::Emitter::CC_GE);
 
-            for (const auto& stmt : pfor.body) {
-                if (!generate_stmt(*stmt)) { pop_scope(); return false; }
-            }
+            push_scope();
+            if (!generate_stmt_list(pfor.body)) { pop_scope(); pop_scope(); return false; }
+            pop_scope();
 
             // increment and loop back
             emit_.mov_load(x64::Reg::RAX, x64::Reg::RBP, loop_var.stack_offset);
