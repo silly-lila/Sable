@@ -17875,6 +17875,17 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     }
                     emit_.pop(x64::Reg::R11);
                     emit_.lea_scaled(x64::Reg::RAX, x64::Reg::R11, x64::Reg::RAX, stride);
+                } else if (un.operand->is<ast::UnaryExpr>() &&
+                           un.operand->as<ast::UnaryExpr>().op == Op::Deref) {
+                    const auto& deref = un.operand->as<ast::UnaryExpr>();
+                    if (auto ptr_t = infer_expr_type(*deref.operand)) {
+                        auto resolved = canonicalize_type(*ptr_t);
+                        const Type& fptr = resolved ? *resolved : *ptr_t;
+                        if (auto* pt = std::get_if<PointerType>(&fptr.kind)) {
+                            target_type = pt->pointee->clone();
+                        }
+                    }
+                    if (!generate_expr(*deref.operand)) return false;
                 } else {
                     error("increment/decrement requires a variable");
                     return false;
@@ -18775,27 +18786,37 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // self is implicit first arg, so total args = 1 + call.args.size()
         const auto& field = call.callee->as<ast::FieldExpr>();
         
-        if (!field.base->is<ast::IdentExpr>()) {
-            error("method calls only supported on variables");
-            return false;
-        }
-        
-        const std::string& var_name = field.base->as<ast::IdentExpr>().name;
         const std::string& method_name = field.field;
-        
-        Symbol* sym = current_scope_->lookup(var_name);
-        if (!sym) {
-            error_undefined_name("variable", var_name, collect_value_name_candidates());
-            return false;
-        }
-        
         std::string class_name;
-        auto sn = get_struct_name(sym->type);
-        if (!sn) {
-            error(std::format("variable '{}' is not a class type", var_name));
-            return false;
+        if (field.base->is<ast::IdentExpr>()) {
+            const std::string& var_name = field.base->as<ast::IdentExpr>().name;
+            if (Symbol* sym = current_scope_->lookup(var_name)) {
+                auto sn = get_struct_name(sym->type);
+                if (!sn) {
+                    error(std::format("variable '{}' is not a class type", var_name));
+                    return false;
+                }
+                class_name = *sn;
+            } else if (auto git = globals_.find(var_name); git != globals_.end()) {
+                auto sn = get_struct_name(git->second.type);
+                if (!sn) {
+                    error(std::format("variable '{}' is not a class type", var_name));
+                    return false;
+                }
+                class_name = *sn;
+            } else {
+                error_undefined_name("variable", var_name, collect_value_name_candidates());
+                return false;
+            }
+        } else {
+            auto base_t = infer_expr_type(*field.base);
+            auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
+            if (!sn) {
+                error("method call receiver is not a class/struct type");
+                return false;
+            }
+            class_name = *sn;
         }
-        class_name = *sn;
         
         std::string mangled_name = class_name + "_" + method_name;
         

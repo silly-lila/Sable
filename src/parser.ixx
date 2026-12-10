@@ -3064,7 +3064,8 @@ private:
         if (!expr) return std::nullopt;
 
         while (true) {
-            if (match(TokenKind::LParen)) {
+            if (current().kind == TokenKind::LParen && current().loc.line == previous().loc.line) {
+                advance();
                 std::vector<ast::ExprPtr> args;
                 if (!check(TokenKind::RParen)) {
                     bool ok = parse_comma_separated_recovering(
@@ -3086,7 +3087,8 @@ private:
                 };
                 expr = std::move(call);
             }
-            else if (match(TokenKind::LBracket)) {
+            else if (current().kind == TokenKind::LBracket && current().loc.line == previous().loc.line) {
+                advance();
                 auto index = parse_expr();
                 consume(TokenKind::RBracket, "expected ']'");
 
