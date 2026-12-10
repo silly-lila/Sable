@@ -2656,7 +2656,9 @@ private:
                     using Op = ast::BinaryExpr::Op;
                     Op op = tail_expr.as<ast::BinaryExpr>().op;
                     if (op == Op::Assign || op == Op::AddAssign || op == Op::SubAssign ||
-                        op == Op::MulAssign || op == Op::DivAssign || op == Op::ModAssign) {
+                        op == Op::MulAssign || op == Op::DivAssign || op == Op::ModAssign ||
+                        op == Op::BitAndAssign || op == Op::BitOrAssign || op == Op::BitXorAssign ||
+                        op == Op::ShlAssign || op == Op::ShrAssign) {
                         cleanup_scope();
                         return Type::make_primitive(PrimitiveType::Void);
                     }
@@ -16014,7 +16016,9 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         }
         if (bin.op == Op::AddAssign || bin.op == Op::SubAssign || 
             bin.op == Op::MulAssign || bin.op == Op::DivAssign ||
-            bin.op == Op::ModAssign) {
+            bin.op == Op::ModAssign || bin.op == Op::BitAndAssign ||
+            bin.op == Op::BitOrAssign || bin.op == Op::BitXorAssign ||
+            bin.op == Op::ShlAssign || bin.op == Op::ShrAssign) {
             return generate_compound_assign(bin);
         }
 
@@ -17030,6 +17034,24 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                 else { emit_.cqo(); emit_.idiv(rhs_reg); }
                 emit_.mov(x64::Reg::RAX, x64::Reg::RDX);
                 break;
+            case Op::BitAndAssign: emit_.and_(x64::Reg::RAX, rhs_reg); break;
+            case Op::BitOrAssign:  emit_.or_(x64::Reg::RAX, rhs_reg); break;
+            case Op::BitXorAssign: emit_.xor_(x64::Reg::RAX, rhs_reg); break;
+            case Op::ShlAssign:
+            case Op::ShrAssign: {
+                bool save_rcx = reg_is_bound(x64::Reg::RCX) && rhs_reg != x64::Reg::RCX;
+                if (save_rcx) emit_.push(x64::Reg::RCX);
+                if (rhs_reg != x64::Reg::RCX) emit_.mov(x64::Reg::RCX, rhs_reg);
+                if (op == Op::ShlAssign) {
+                    emit_.shl_cl(x64::Reg::RAX);
+                } else if (is_unsigned) {
+                    emit_.shr_cl(x64::Reg::RAX);
+                } else {
+                    emit_.sar_cl(x64::Reg::RAX);
+                }
+                if (save_rcx) emit_.pop(x64::Reg::RCX);
+                break;
+            }
             default:
                 error("unsupported compound assignment operator");
                 return false;
@@ -19030,6 +19052,13 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
             if (ft.is_integer() || is_bool_type(ft)) {
                 return generate_dll_builtin_print_dec(call);
             }
+            if (ft.is_float()) {
+                bool is_f32 = false;
+                if (auto* p = std::get_if<PrimitiveType>(&ft.kind)) {
+                    is_f32 = (*p == PrimitiveType::F32);
+                }
+                return generate_dll_builtin_print_float(call, is_f32);
+            }
         }
         
         if (!generate_expr(*call.args[0])) return false;
@@ -19100,11 +19129,105 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         return true;
     }
 
+    [[nodiscard]] bool generate_dll_builtin_print_float(const ast::CallExpr& call, bool is_f32) {
+        if (!generate_expr(*call.args[0])) return false;
+        (void)is_f32; // float values in RAX are canonicalized f64 bits
+        emit_.push(x64::Reg::RDI);
+        emit_.push(x64::Reg::RSI);
+        emit_.sub_imm(x64::Reg::RSP, 64);
+
+        emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xC9); // xor r9, r9
+        emit_.test(x64::Reg::RAX, x64::Reg::RAX);
+        std::size_t jns_pos = emit_.jcc_rel32(x64::Emitter::CC_NS);
+        emit_.mov_imm64(x64::Reg::RDX, 0x7FFFFFFFFFFFFFFFULL);
+        emit_.and_(x64::Reg::RAX, x64::Reg::RDX);
+        emit_.mov_imm32(x64::Reg::R9, 1);
+        emit_.patch_jump(jns_pos);
+
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6E); emit_.buffer().emit8(0xC0); // movq xmm0, rax
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xC0); // cvttsd2si r8, xmm0
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x49); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2A); emit_.buffer().emit8(0xC8); // cvtsi2sd xmm1, r8
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x5C); emit_.buffer().emit8(0xC1); // subsd xmm0, xmm1
+        emit_.mov_imm64(x64::Reg::RAX, 0x412E848000000000ULL); // 1000000.0
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6E); emit_.buffer().emit8(0xC8); // movq xmm1, rax
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x59); emit_.buffer().emit8(0xC1); // mulsd xmm0, xmm1
+        emit_.mov_imm64(x64::Reg::RAX, 0x3FE0000000000000ULL); // 0.5
+        emit_.buffer().emit8(0x66); emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x6E); emit_.buffer().emit8(0xC8); // movq xmm1, rax
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x58); emit_.buffer().emit8(0xC1); // addsd xmm0, xmm1
+        emit_.buffer().emit8(0xF2); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x0F); emit_.buffer().emit8(0x2C); emit_.buffer().emit8(0xD0); // cvttsd2si r10, xmm0
+
+        emit_.cmp_imm(x64::Reg::R10, 1000000);
+        std::size_t no_carry = emit_.jcc_rel32(x64::Emitter::CC_L);
+        emit_.sub_imm(x64::Reg::R10, 1000000);
+        emit_.add_smart(x64::Reg::R8, 1);
+        emit_.patch_jump(no_carry);
+
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x7C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x3A); // lea rdi, [rsp+0x3A]
+        emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x07); emit_.buffer().emit8(0x00); // mov byte [rdi], 0
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xCF); // dec rdi
+
+        emit_.mov_imm32(x64::Reg::RSI, 6);
+        emit_.buffer().emit8(0xB9); emit_.buffer().emit32(10); // mov ecx, 10
+        std::size_t frac_loop = emit_.buffer().pos();
+        emit_.note_jump_target(frac_loop);
+        emit_.mov(x64::Reg::RAX, x64::Reg::R10);
+        emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xF1); // div rcx
+        emit_.mov(x64::Reg::R10, x64::Reg::RAX);
+        emit_.buffer().emit8(0x80); emit_.buffer().emit8(0xC2); emit_.buffer().emit8(0x30); // add dl, '0'
+        emit_.buffer().emit8(0x88); emit_.buffer().emit8(0x17); // mov [rdi], dl
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xCF); // dec rdi
+        emit_.sub_imm(x64::Reg::RSI, 1);
+        emit_.jcc_rel32_to(x64::Emitter::CC_NE, frac_loop);
+
+        emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x07); emit_.buffer().emit8(0x2E); // mov byte [rdi], '.'
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xCF); // dec rdi
+
+        std::size_t int_loop = emit_.buffer().pos();
+        emit_.note_jump_target(int_loop);
+        emit_.mov(x64::Reg::RAX, x64::Reg::R8);
+        emit_.xor_32(x64::Reg::EDX, x64::Reg::EDX);
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xF1); // div rcx
+        emit_.mov(x64::Reg::R8, x64::Reg::RAX);
+        emit_.buffer().emit8(0x80); emit_.buffer().emit8(0xC2); emit_.buffer().emit8(0x30); // add dl, '0'
+        emit_.buffer().emit8(0x88); emit_.buffer().emit8(0x17); // mov [rdi], dl
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xCF); // dec rdi
+        emit_.test(x64::Reg::R8, x64::Reg::R8);
+        emit_.jcc_rel32_to(x64::Emitter::CC_NE, int_loop);
+
+        emit_.test(x64::Reg::R9, x64::Reg::R9);
+        std::size_t no_sign = emit_.jcc_rel32(x64::Emitter::CC_E);
+        emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x07); emit_.buffer().emit8(0x2D); // mov byte [rdi], '-'
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xCF); // dec rdi
+        emit_.patch_jump(no_sign);
+
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0xFF); emit_.buffer().emit8(0xC7); // inc rdi
+        emit_.mov(x64::Reg::RCX, x64::Reg::RDI);
+        emit_startup_call(print_offset_);
+        emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x20); emit_.buffer().emit8(0x0A);
+        emit_.buffer().emit8(0xC6); emit_.buffer().emit8(0x44); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x21); emit_.buffer().emit8(0x00);
+        emit_.buffer().emit8(0x48); emit_.buffer().emit8(0x8D); emit_.buffer().emit8(0x4C); emit_.buffer().emit8(0x24); emit_.buffer().emit8(0x20);
+        emit_startup_call(print_offset_);
+        emit_.add_smart(x64::Reg::RSP, 64);
+        emit_.pop(x64::Reg::RSI);
+        emit_.pop(x64::Reg::RDI);
+        emit_.mov_imm32(x64::Reg::RAX, 0);
+        return true;
+    }
+
     [[nodiscard]] bool generate_dll_builtin_print_dec(const ast::CallExpr& call) {
-        // signed decimal print with negative handling
+        // decimal print (unsigned for u64, signed otherwise)
         if (call.args.empty()) {
             error("print_dec requires an argument");
             return false;
+        }
+        bool is_u64 = false;
+        if (auto arg_t = infer_expr_type(*call.args[0])) {
+            auto res = canonicalize_type(*arg_t);
+            const Type& ft = res ? *res : *arg_t;
+            if (auto* p = std::get_if<PrimitiveType>(&ft.kind)) {
+                is_u64 = (*p == PrimitiveType::U64);
+            }
         }
         
         if (!generate_expr(*call.args[0])) return false;
@@ -19118,22 +19241,24 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // r9 = is_negative flag
         emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x31); emit_.buffer().emit8(0xC9);  // xor r9, r9
         
-        // check sign
-        emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x85); emit_.buffer().emit8(0xC0);  // test r8, r8
-        std::size_t jns_pos = emit_.buffer().pos();
-        emit_.buffer().emit8(0x79); emit_.buffer().emit8(0x00);  // jns .positive
-        
-        // negative: negate r8, set r9=1
-        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xD8);  // neg r8
-        emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xC7); emit_.buffer().emit8(0xC1);
-        emit_.buffer().emit8(0x01); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00);  // mov r9, 1
-        
-        // .positive:
-        std::size_t positive_label = emit_.buffer().pos();
-        {
-            auto off = static_cast<std::int64_t>(positive_label) - static_cast<std::int64_t>(jns_pos) - 2;
-            if (off < -128 || off > 127) throw std::logic_error("short jump offset out of range");
-            emit_.buffer().data()[jns_pos + 1] = static_cast<std::uint8_t>(off);
+        if (!is_u64) {
+            // check sign
+            emit_.buffer().emit8(0x4D); emit_.buffer().emit8(0x85); emit_.buffer().emit8(0xC0);  // test r8, r8
+            std::size_t jns_pos = emit_.buffer().pos();
+            emit_.buffer().emit8(0x79); emit_.buffer().emit8(0x00);  // jns .positive
+            
+            // negative: negate r8, set r9=1
+            emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xF7); emit_.buffer().emit8(0xD8);  // neg r8
+            emit_.buffer().emit8(0x49); emit_.buffer().emit8(0xC7); emit_.buffer().emit8(0xC1);
+            emit_.buffer().emit8(0x01); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00); emit_.buffer().emit8(0x00);  // mov r9, 1
+            
+            // .positive:
+            std::size_t positive_label = emit_.buffer().pos();
+            {
+                auto off = static_cast<std::int64_t>(positive_label) - static_cast<std::int64_t>(jns_pos) - 2;
+                if (off < -128 || off > 127) throw std::logic_error("short jump offset out of range");
+                emit_.buffer().data()[jns_pos + 1] = static_cast<std::uint8_t>(off);
+            }
         }
         
         // rdi = end of stack buffer, fill backwards

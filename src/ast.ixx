@@ -148,7 +148,7 @@ struct BinaryExpr {
         Eq, Ne, Lt, Gt, Le, Ge,
         And, Or,
         Assign,
-        AddAssign, SubAssign, MulAssign, DivAssign, ModAssign,
+        AddAssign, SubAssign, MulAssign, DivAssign, ModAssign, BitAndAssign, BitOrAssign, BitXorAssign, ShlAssign, ShrAssign,
     };
     Op op;
     ExprPtr lhs;

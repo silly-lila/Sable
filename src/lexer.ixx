@@ -79,7 +79,7 @@ enum class TokenKind : std::uint8_t {
     Shl, Shr,
     Eq, Ne, Lt, Gt, Le, Ge,
     AndAnd, OrOr, Bang,
-    Assign, PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
+    Assign, PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, ShlEq, ShrEq,
     PlusPlus, MinusMinus,   // ++ and --
     
     // Delimiters
@@ -868,7 +868,13 @@ private:
             case '@': return single(TokenKind::At);
             case '#': return single(TokenKind::Hash);
             case '~': return single(TokenKind::Tilde);
-            case '^': return single(TokenKind::Caret);
+            case '^': {
+                if (peek() == '=') {
+                    advance();
+                    return make_token(TokenKind::CaretEq, "^=", start);
+                }
+                return single(TokenKind::Caret);
+            }
 
             case '+': {
                 if (peek() == '=') { 
@@ -927,6 +933,10 @@ private:
                     advance(); 
                     return make_token(TokenKind::AndAnd, "&&", start);
                 }
+                if (peek() == '=') {
+                    advance();
+                    return make_token(TokenKind::AmpEq, "&=", start);
+                }
                 return single(TokenKind::Ampersand);
             }
 
@@ -934,6 +944,10 @@ private:
                 if (peek() == '|') { 
                     advance(); 
                     return make_token(TokenKind::OrOr, "||", start);
+                }
+                if (peek() == '=') {
+                    advance();
+                    return make_token(TokenKind::PipeEq, "|=", start);
                 }
                 return single(TokenKind::Pipe);
             }
@@ -961,6 +975,10 @@ private:
             case '<': {
                 if (peek() == '<') { 
                     advance(); 
+                    if (peek() == '=') {
+                        advance();
+                        return make_token(TokenKind::ShlEq, "<<=", start);
+                    }
                     return make_token(TokenKind::Shl, "<<", start);
                 }
                 if (peek() == '=') { 
@@ -973,6 +991,10 @@ private:
             case '>': {
                 if (peek() == '>') { 
                     advance(); 
+                    if (peek() == '=') {
+                        advance();
+                        return make_token(TokenKind::ShrEq, ">>=", start);
+                    }
                     return make_token(TokenKind::Shr, ">>", start);
                 }
                 if (peek() == '=') { 

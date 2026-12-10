@@ -568,6 +568,11 @@ private:
             case TokenKind::StarEq:
             case TokenKind::SlashEq:
             case TokenKind::PercentEq:
+            case TokenKind::AmpEq:
+            case TokenKind::PipeEq:
+            case TokenKind::CaretEq:
+            case TokenKind::ShlEq:
+            case TokenKind::ShrEq:
             case TokenKind::Plus:
             case TokenKind::Minus:
             case TokenKind::Star:
@@ -2421,14 +2426,18 @@ private:
 
                 std::optional<std::int64_t> explicit_value;
                 if (match(TokenKind::Assign)) {
+                    bool is_neg = match(TokenKind::Minus);
                     Token val_tok = consume(TokenKind::IntLit, "expected integer value");
                     auto* val_ptr = std::get_if<std::int64_t>(&val_tok.value);
                     if (!val_ptr) {
                         error("expected integer value for enum variant");
                         return true;
                     }
-                    explicit_value = *val_ptr;
-                    next_value = *val_ptr + 1;
+                    std::int64_t v = is_neg
+                        ? static_cast<std::int64_t>(-static_cast<std::uint64_t>(*val_ptr))
+                        : *val_ptr;
+                    explicit_value = v;
+                    next_value = v + 1;
                 } else {
                     explicit_value = next_value++;
                 }
@@ -2948,7 +2957,12 @@ private:
                                 op == ast::BinaryExpr::Op::SubAssign ||
                                 op == ast::BinaryExpr::Op::MulAssign ||
                                 op == ast::BinaryExpr::Op::DivAssign ||
-                                op == ast::BinaryExpr::Op::ModAssign);
+                                op == ast::BinaryExpr::Op::ModAssign ||
+                                op == ast::BinaryExpr::Op::BitAndAssign ||
+                                op == ast::BinaryExpr::Op::BitOrAssign ||
+                                op == ast::BinaryExpr::Op::BitXorAssign ||
+                                op == ast::BinaryExpr::Op::ShlAssign ||
+                                op == ast::BinaryExpr::Op::ShrAssign);
             auto rhs = parse_expr_prec(right_assoc ? prec : prec + 1);
             if (!rhs) return std::nullopt;
 
@@ -2993,6 +3007,11 @@ private:
             case TokenKind::StarEq:  return std::pair{Op::MulAssign, 0};
             case TokenKind::SlashEq: return std::pair{Op::DivAssign, 0};
             case TokenKind::PercentEq: return std::pair{Op::ModAssign, 0};
+            case TokenKind::AmpEq:     return std::pair{Op::BitAndAssign, 0};
+            case TokenKind::PipeEq:    return std::pair{Op::BitOrAssign, 0};
+            case TokenKind::CaretEq:   return std::pair{Op::BitXorAssign, 0};
+            case TokenKind::ShlEq:     return std::pair{Op::ShlAssign, 0};
+            case TokenKind::ShrEq:     return std::pair{Op::ShrAssign, 0};
             default: return std::nullopt;
         }
     }
