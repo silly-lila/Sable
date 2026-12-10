@@ -413,7 +413,7 @@ function int bitset_words_for(int bit_count) {
     if bit_count <= 0 {
         return 0
     }
-    return (bit_count + BITSET_WORD_BITS - 1) / BITSET_WORD_BITS
+    return ((bit_count - 1) / BITSET_WORD_BITS) + 1
 }
 
 function BitSet bitset_alloc_handle() {
@@ -555,7 +555,7 @@ function i64 bitset_word_mask(int bit_index) {
 
 // bits a bit to 1, growing if needed. returns false on allocation failure.
 function bool bitset_set(BitSet bits, int index) {
-    if bits == 0 || index < 0 {
+    if bits == 0 || index < 0 || index == 0x7FFFFFFFFFFFFFFF {
         return false
     }
     if index >= bits.bit_count {
@@ -654,9 +654,12 @@ function int bitset_find_next(BitSet bits, int start) {
     if index < 0 {
         index = 0
     }
-    while index < bits.bit_count {
+    while index >= 0 && index < bits.bit_count {
         if bitset_get(bits, index) {
             return index
+        }
+        if index == 0x7FFFFFFFFFFFFFFF {
+            break
         }
         index++
     }
@@ -690,7 +693,8 @@ function int bitset_and_count(BitSet a, BitSet b) {
     while i < shared {
         var word = words_a[i] & words_b[i]
         while word != 0 {
-            word = word & (word - 1)
+            word = word & (word -)SBBITSET"
+            R"SBBITSET( 1)
             total++
         }
         i++
@@ -698,8 +702,7 @@ function int bitset_and_count(BitSet a, BitSet b) {
     return total
 }
 
-// true when a and b share at)SBBITSET"
-            R"SBBITSET( least one bits bit.
+// true when a and b share at least one bits bit.
 function bool bitset_intersects(BitSet a, BitSet b) {
     if a == 0 || b == 0 {
         return false
@@ -753,7 +756,7 @@ function int codec_hex_char_value(int ch) {
 
 // number of characters hex_encode_bytes will produce
 function int codec_hex_encoded_len(int len) {
-    if len <= 0 {
+    if len <= 0 || len > 0x3FFFFFFFFFFFFFFE {
         return 0
     }
     return len * 2
@@ -764,7 +767,7 @@ function int codec_hex_decoded_len(int len) {
     if len <= 0 {
         return 0
     }
-    return (len + 1) / 2
+    return ((len - 1) / 2) + 1
 }
 
 // encode bytes as lowercase hex into a caller buffer. returns chars written.
@@ -952,7 +955,11 @@ function int codec_b64_encoded_len(int len) {
     if len <= 0 {
         return 0
     }
-    return ((len + 2) / 3) * 4
+    let groups = ((len - 1) / 3) + 1
+    if groups > 0x1FFFFFFFFFFFFFFE {
+        return 0
+    }
+    return groups * 4
 }
 
 // upper bound on bytes a base64 string of `chars` characters can decode to
@@ -960,7 +967,11 @@ function int codec_b64_decoded_len(int chars) {
     if chars <= 0 {
         return 0
     }
-    return ((chars + 3) / 4) * 3
+    let groups = ((chars - 1) / 4) + 1
+    if groups > 0x2AAAAAAAAAAAAA99 {
+        return 0
+    }
+    return groups * 3
 }
 
 // encode bytes as standard base64 with '=' padding. returns chars written.
@@ -1002,12 +1013,12 @@ function int codec_b64_encode_into(ptr dst, ptr src, int len) {
 
 function str codec_b64_encode(ptr src, int len) {
     var result = 0 as ptr
-    if src != 0 && len > 0 {
+ )SBCODEC"
+            R"SBCODEC(   if src != 0 && len > 0 {
         let block = malloc(codec_b64_encoded_len(len) + 1)
         if block != 0 {
             let written = codec_b64_encode_into(block, src, len)
-            mem.write8(block + wri)SBCODEC"
-            R"SBCODEC(tten, 0)
+            mem.write8(block + written, 0)
             result = block
         }
     }
@@ -1469,6 +1480,9 @@ function str fmt_int(int number) {
 
 function str fmt_int_pad_left(int number, int width) {
     let raw = int_to_string(number)
+    if raw == 0 {
+        return text_clone("")
+    }
     let out = text_pad_left(raw, width, "0")
     free(raw)
     return out
@@ -1479,9 +1493,12 @@ function str fmt_pair(str key, str val) {
 }
 
 function str fmt_csv3(str a, str b, str c) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
     let total = la + lb + lc + 2
     let buf = malloc(total + 1)
     if buf == 0 {
@@ -1527,10 +1544,16 @@ function str fmt_hex_byte(int byte_value) {
 // - fs_read_text/fs_read_or return heap strings; caller must free.
 
 function str fs_read_text(str file_path) {
+    if file_path == 0 {
+        return 0 as str
+    }
     return read_file(file_path)
 }
 
 function int fs_write_text(str file_path, str body) {
+    if file_path == 0 || body == 0 {
+        return 0
+    }
     return write_file(file_path, body)
 }
 
@@ -1676,13 +1699,13 @@ function i64 hash_crc32(str text_value) {
 // splitmix64 finalizer: avalanches every input bit across the output. This is
 // the step that makes a sequential id usable as a hash table index.
 function i64 hash_mix_i64(i64 value) {
-    var x = value
+    var x = value as u64
     x = x ^ (x >> 33)
-    x = x * HASH_MIX_MUL1
+    x = x * (HASH_MIX_MUL1 as u64)
     x = x ^ (x >> 29)
-    x = x * HASH_MIX_MUL2
+    x = x * (HASH_MIX_MUL2 as u64)
     x = x ^ (x >> 32)
-    return x
+    return x as i64
 }
 
 // Combine two hashes into one. Order matters, so (a, b) and (b, a) differ.
@@ -1968,14 +1991,26 @@ function bool http_is_digit(int ch) {
 }
 
 function int http_len(str text_value) {
+    if text_value == 0 {
+        return 0
+    }
     return string_length(text_value)
 }
 
 function bool http_eq(str left, str right) {
+    if left == 0 and right == 0 {
+        return true
+    }
+    if left == 0 or right == 0 {
+        return false
+    }
     return string_equals(left, right) != 0
 }
 
 function bool http_is_empty(str text_value) {
+    if text_value == 0 {
+        return true
+    }
     return string_length(text_value) == 0
 }
 
@@ -2021,7 +2056,8 @@ function int http_hex_digit(int ch) {
     if ch >= 65 and ch <= 70 {
         return ch - 55
     }
-    if ch >= 97 and ch <= 102 {
+    if )SBHTTP"
+            R"SBHTTP(ch >= 97 and ch <= 102 {
         return ch - 87
     }
     return -1
@@ -2034,8 +2070,7 @@ function int http_hex_char(int nibble) {
     return 65 + nibble - 10
 }
 
-// percent-encode for )SBHTTP"
-            R"SBHTTP(URLs and query values: unreserved (alnum -_.~) pass through
+// percent-encode for URLs and query values: unreserved (alnum -_.~) pass through
 function int http_url_encoded_len(str text_value) {
     if text_value == 0 {
         return 0
@@ -2148,8 +2183,17 @@ function str http_url_decode(str text_value) {
 }
 
 function int http_find(str text_value, str needle) {
-    let text_len_val = string_length(text_value)
+    if needle == 0 {
+        return 0
+    }
     let needle_len = string_length(needle)
+    if needle_len == 0 {
+        return 0
+    }
+    if text_value == 0 {
+        return -1
+    }
+    let text_len_val = string_length(text_value)
     if needle_len == 0 {
         return 0
     }
@@ -2174,6 +2218,9 @@ function int http_find(str text_value, str needle) {
 }
 
 function int http_rfind_char(str text_value, int ch) {
+    if text_value == 0 {
+        return -1
+    }
     let p = text_value as ptr
     let target = ch & 255
     var i = string_length(text_value) - 1
@@ -2316,10 +2363,14 @@ function HttpResponse http_response_new_binary(int status, ptr body_bytes, int b
         if raw_headers != 0 {
             free(raw_headers)
         }
+        if body_bytes != 0 {
+            free(body_bytes)
+        }
         return 0 as HttpResponse
     }
     response.status = status
-    response.raw_headers = raw_headers
+    response.r)SBHTTP"
+            R"SBHTTP(aw_headers = raw_headers
     response.body_bytes = body_bytes
     response.body_len = body_len
     if body_bytes != 0 {
@@ -2338,8 +2389,7 @@ function HttpWideParts http_wide_parts_new() {
     parts.user_agent_w = 0
     parts.method_w = 0
     parts.host_w = 0
-   )SBHTTP"
-            R"SBHTTP( parts.path_w = 0
+    parts.path_w = 0
     return parts
 }
 
@@ -2667,7 +2717,8 @@ function void http_config_set_follow_redirects(HttpConfig cfg, bool follow) {
     }
 }
 
-function void http_config_set_cookie_jar(HttpConfig cfg, HttpCookieJar jar) {
+function void http_config_set_cookie_jar(HttpConfig cfg, HttpCook)SBHTTP"
+            R"SBHTTP(ieJar jar) {
     if cfg == 0 {
         return
     }
@@ -2683,8 +2734,7 @@ function void http_config_set_sink(HttpConfig cfg, HttpSinkFn sink) {
         return
     }
     cfg.stream_sink = sink
-)SBHTTP"
-            R"SBHTTP(}
+}
 
 function void http_config_set_sink_ctx(HttpConfig cfg, HttpSinkFn sink, ptr context) {
     if cfg == 0 {
@@ -2900,7 +2950,8 @@ function void http_cookie_set(HttpCookieJar jar, str domain, str path, str name,
         let dm = mem.read(jar.domains + i * 8) as str
         let pt = mem.read(jar.paths + i * 8) as str
         if http_eq(nm, name) and http_eq(dm, domain) and http_eq(pt, path) {
-            let old = mem.read(jar.values + i * 8) as str
+            let ol)SBHTTP"
+            R"SBHTTP(d = mem.read(jar.values + i * 8) as str
             if old != 0 { free(old) }
             mem.write(jar.values + i * 8, http_dup(value) as int)
             return
@@ -2914,8 +2965,7 @@ function void http_cookie_set(HttpCookieJar jar, str domain, str path, str name,
     mem.write(jar.names + idx * 8, http_dup(name) as int)
     mem.write(jar.values + idx * 8, http_dup(value) as int)
     mem.write(jar.domains + idx * 8, http_dup(domain) as int)
-    mem.write(jar.paths + idx)SBHTTP"
-            R"SBHTTP( * 8, http_dup(path) as int)
+    mem.write(jar.paths + idx * 8, http_dup(path) as int)
     mem.write(jar.secure + idx * 8, secure as int)
     jar.count = idx + 1
 }
@@ -2954,7 +3004,9 @@ function str http_cookie_header_for(HttpCookieJar jar, str domain) {
         let vl = mem.read(jar.values + i * 8) as str
         if http_eq(dm, domain) and nm != 0 {
             var piece = http_join2(nm, "=")
-            let with_val = http_join2(piece, vl)
+            var val_s = vl
+            if val_s == 0 { val_s = "" }
+            let with_val = http_join2(piece, val_s)
             free(piece)
             var next = ""
             if matched > 0 {
@@ -3150,7 +3202,8 @@ function ptr http_read_body_bytes(ptr request_handle, ptr query_data_available, 
             if total_len > 0 {
                 memcpy(next_buf, buf, total_len)
             }
-            free(buf)
+            free(buf)SBHTTP"
+            R"SBHTTP()
             buf = next_buf
             cap = new_cap
         }
@@ -3175,8 +3228,7 @@ function ptr http_read_body_bytes(ptr request_handle, ptr query_data_available, 
         mem.write(len_out, 0)
         return 0
     }
-    m)SBHTTP"
-            R"SBHTTP(em.write8(buf + total_len, 0)
+    mem.write8(buf + total_len, 0)
     mem.write(len_out, total_len)
     return buf
 }
@@ -3414,7 +3466,8 @@ enum HttpRequestOffset {
     HeaderBuf = 16,       // ptr raw "Name: Value\r\n..." text
     HeaderLen = 24,       // int
     HeaderCap = 32,       // int
-    Body = 40,            // ptr raw bytes
+    Body = 40,            // ptr raw byt)SBHTTP"
+            R"SBHTTP(es
     BodyLen = 48,          // int
     ContentType = 56,     // str
     UserAgent = 64,       // str
@@ -3431,8 +3484,7 @@ view HttpRequest {
     header_buf: ptr @ HttpRequestOffset.HeaderBuf
     header_len: int @ HttpRequestOffset.HeaderLen
     header_cap: int @ HttpRequestOffset.HeaderCap
-    body: ptr @ )SBHTTP"
-            R"SBHTTP(HttpRequestOffset.Body
+    body: ptr @ HttpRequestOffset.Body
     body_len: int @ HttpRequestOffset.BodyLen
     content_type: str @ HttpRequestOffset.ContentType
     user_agent: str @ HttpRequestOffset.UserAgent
@@ -3498,7 +3550,12 @@ function HttpRequest http_request_new(str method, str url) {
     req.url = http_dup(url)
     req.header_buf = malloc(64)
     req.header_len = 0
-    req.header_cap = 64
+    if req.header_buf != 0 {
+        req.header_cap = 64
+        mem.write8(req.header_buf, 0)
+    } else {
+        req.header_cap = 0
+    }
     req.body = 0
     req.body_len = 0
     req.content_type = 0 as str
@@ -3506,26 +3563,25 @@ function HttpRequest http_request_new(str method, str url) {
     req.timeout_ms = 30000
     req.follow_redirects = 1
     req.config = 0
-    if req.header_buf != 0 {
-        mem.write8(req.header_buf, 0)
-    }
     return req
 }
 
 function void http_request_header(HttpRequest req, str name, str value) {
-    if req == 0 or req.header_buf == 0 {
+    if req == 0 or req.header_buf == 0 or name == 0 or value == 0 {
         return
     }
     let line = http_join4(name, ": ", value, "\r\n")
     let line_len = string_length(line)
+    let need_grow = req.header_len + line_len + 1 > req.header_cap
     let new_cap = http_buf_new_cap(req.header_len, req.header_cap, line_len)
-    let grown = http_buf_reserve(req.header_buf, req.header_len, req.header_cap, line_len)
-    req.header_buf = grown
-    req.header_cap = new_cap
-    if grown == 0 {
+    let old_buf = req.header_buf
+    let grown = http_buf_reserve(old_buf, req.header_len, req.header_cap, line_len)
+    if grown == 0 or (need_grow and grown == old_buf) {
         free(line)
         return
     }
+    req.header_buf = grown
+    req.header_cap = new_cap
     memcpy(grown + req.header_len, line as ptr, line_len)
     req.header_len = req.header_len + line_len
     mem.write8(grown + req.header_len, 0)
@@ -3706,7 +3762,8 @@ function HttpResponse http_request_send(HttpRequest req) {
     let query_headers_fn = get_proc(module_handle, "WinHttpQueryHeaders")
     let read_data_fn = get_proc(module_handle, "WinHttpReadData")
     let set_timeouts_fn = get_proc(module_handle, "WinHttpSetTimeouts")
-    let close_handle_fn = get_proc(module_handle, "WinHttpCloseHandle")
+    let clos)SBHTTP"
+            R"SBHTTP(e_handle_fn = get_proc(module_handle, "WinHttpCloseHandle")
     let set_option_fn = get_proc(module_handle, "WinHttpSetOption")
 
     if open_fn == 0 or connect_fn == 0 or open_request_fn == 0 or send_request_fn == 0 or
@@ -3722,8 +3779,7 @@ function HttpResponse http_request_send(HttpRequest req) {
     if host_w == 0 or method_w == 0 or path_w == 0 {
         if host_w != 0 { free(host_w) }
         if method_w != 0 { free(method_w) }
-        if path_w !)SBHTTP"
-            R"SBHTTP(= 0 { free(path_w) }
+        if path_w != 0 { free(path_w) }
         http_url_free(parsed)
         return http_fail_response()
     }
@@ -3930,7 +3986,8 @@ function bool http_header_name_eq(str block, int start, int name_len, str name) 
     var i = 0
     while i < name_len {
         if http_ascii_lower(mem.read8(bp + start + i)) != http_ascii_lower(mem.read8(np + i)) {
-            return false
+          )SBHTTP"
+            R"SBHTTP(  return false
         }
         i++
     }
@@ -3951,13 +4008,12 @@ function str http_header_find(str block, str name) {
     let bp = block as ptr
     var line_start = 0
     while line_start < len {
-        // find end of this line
+        // find end of this line (supports both CRLF and LF-only)
         var line_end = line_start
-        while line_end < len and mem.read8(bp + line_end) != 13 {
+        while line_end < len and mem.read8(bp + line_end) != 13 and mem.read8(bp + line_end) != 10 {
             line_end++
         }
-        // does "name:" start t)SBHTTP"
-            R"SBHTTP(his line?
+        // does "name:" start this line?
         if line_end - line_start > name_len and
            http_header_name_eq(block, line_start, name_len, name) and
            mem.read8(bp + line_start + name_len) == 58 {
@@ -4059,7 +4115,7 @@ function HttpResponse http_head(str url) {
 
 // build a query string from parallel key/value arrays; values are percent-encoded
 function str http_build_query(ptr keys, ptr values, int count) {
-    if count <= 0 {
+    if count <= 0 or keys == 0 or values == 0 {
         return http_empty_text()
     }
     // first pass: total length
@@ -4116,7 +4172,9 @@ function str http_url_with_query(str url, str key, str value) {
     }
     let ek = http_url_encode(key)
     let ev = http_url_encode(value)
-    let result = http_join4(url, sep, ek, http_join2("=", ev))
+    let eq_ev = http_join2("=", ev)
+    let result = http_join4(url, sep, ek, eq_ev)
+    free(eq_ev)
     free(ek)
     free(ev)
     return result
@@ -4209,7 +4267,8 @@ function str http_basic_auth(str username, str password) {
 }
 
 // set an Authorization: Basic ... header from credentials
-function void http_request_basic_auth(HttpRequest req, str username, str password) {
+function )SBHTTP"
+            R"SBHTTP(void http_request_basic_auth(HttpRequest req, str username, str password) {
     if req == 0 {
         return
     }
@@ -4233,8 +4292,7 @@ function str http_multipart_field(str field_name, str value, str boundary) {
 }
 
 function str http_multipart_content_type(str boundary) {
- )SBHTTP"
-            R"SBHTTP(   return http_join2("multipart/form-data; boundary=", boundary)
+    return http_join2("multipart/form-data; boundary=", boundary)
 }
 )SBHTTP"},
         {"json", R"SBJSON(import ascii
@@ -4607,11 +4665,17 @@ function str json_parse_string_raw(JsonCursor cursor) {
                     return 0 as str
                 }
 
-                if codepoint >= 55296 and codepoint <= 56319 and cursor.index + 1 < total and mem.read8(p + cursor.index) == 92 and mem.read8(p + cursor.index + 1) == 117 {
-                    cursor.index = cursor.index + 2
-                    let low = json_hex4(cursor)
-                    if low >= 56320 and low <= 57343 {
-                        codepoint = 65536 + ((codepoint - 55296) << 10) + (low - 56320)
+                if codepoint >= 55296 and codepoint <= 56319 {
+                    if cursor.index + 1 < total and mem.read8(p + cursor.index) == 92 and mem.read8(p + cursor.index + 1) == 117 {
+                        cursor.index = cursor.index + 2
+                        let low = json_hex4(cursor)
+                        if low >= 56320 and low <= 57343 {
+                            codepoint = 65536 + ((codepoint - 55296) << 10) + (low - 56320)
+                        } else {
+                            free(out_buf)
+                            json_fail(cursor)
+                            return 0 as str
+                        }
                     } else {
                         free(out_buf)
                         json_fail(cursor)
@@ -4730,6 +4794,14 @@ function void json_append_child(JsonValue parent, JsonValue child) {
 }
 
 function JsonValue json_parse_value(JsonCursor cursor) {
+    return json_parse_value_depth(cursor, 0)
+}
+
+function JsonValue json_parse_value_depth(JsonCursor cursor, int depth) {
+    if depth > 512 {
+        json_fail(cursor)
+        return 0 as JsonValue
+    }
     json_skip_ws_cursor(cursor)
     if !json_cursor_is_ok(cursor) {
         return 0 as JsonValue
@@ -4786,7 +4858,7 @@ function JsonValue json_parse_value(JsonCursor cursor) {
                 return 0 as JsonValue
             }
 
-            let child = json_parse_value(cursor)
+            let child = json_parse_value_depth(cursor, depth + 1)
             if child == 0 {
                 free(key_name)
                 json_free(obj)
@@ -4833,7 +4905,7 @@ function JsonValue json_parse_value(JsonCursor cursor) {
 
         var done = false
         while json_cursor_is_ok(cursor) and !done {
-            let child = json_parse_value(cursor)
+            let child = json_parse_value_depth(cursor, depth + 1)
             if child == 0 {
                 json_free(arr)
                 return 0 as JsonValue
@@ -4852,7 +4924,8 @@ function JsonValue json_parse_value(JsonCursor cursor) {
                 json_fail(cursor)
                 return 0 as JsonValue
             }
-        }
+     )SBJSON"
+            R"SBJSON(   }
 
         if done {
             return arr
@@ -4868,22 +4941,25 @@ function JsonValue json_parse_value(JsonCursor cursor) {
             return 0 as JsonValue
         }
         let value_node = json_new(JSON_KIND_BOOL)
-        if value_node != 0 {
-            value_node.bool_value = 1
+        if value_node == 0 {
+            json_fail(cursor)
+            return 0 as JsonValue
         }
+        value_node.bool_value = 1
         return value_node
     }
 
     if ch == 102 {
-        if !json_match_word(cur)SBJSON"
-            R"SBJSON(sor, "false") {
+        if !json_match_word(cursor, "false") {
             json_fail(cursor)
             return 0 as JsonValue
         }
         let value_node = json_new(JSON_KIND_BOOL)
-        if value_node != 0 {
-            value_node.bool_value = 0
+        if value_node == 0 {
+            json_fail(cursor)
+            return 0 as JsonValue
         }
+        value_node.bool_value = 0
         return value_node
     }
 
@@ -4892,7 +4968,11 @@ function JsonValue json_parse_value(JsonCursor cursor) {
             json_fail(cursor)
             return 0 as JsonValue
         }
-        return json_new(JSON_KIND_NULL)
+        let value_node = json_new(JSON_KIND_NULL)
+        if value_node == 0 {
+            json_fail(cursor)
+        }
+        return value_node
     }
 
     if ch == 45 or ascii_is_digit(ch) {
@@ -5152,7 +5232,8 @@ function str json_escape_string_inner(str raw_text) {
             out_idx = out_idx + 2
         } else if ch < 32 {
             out_idx = json_write_escape_u00(out_buf, out_idx, ch)
-        } else {
+        })SBJSON"
+            R"SBJSON( else {
             mem.write8(out_buf + out_idx, ch)
             out_idx++
         }
@@ -5173,20 +5254,30 @@ function str json_quote_string(str raw_text) {
 }
 
 function str json_append_keep(str left, str right) {
-    let out = string_append(left, right)
-    free(left)
+    var l = left
+    var r = right
+    if l == 0 { l = "" }
+    if r == 0 { r = "" }
+    let out = string_append(l, r)
+    if left != 0 { free(left) }
     return out
 }
 
 function str json_append_take(str left, str right) {
-    let out = string_append(left, right)
-    free(left)
-    free(right)
+    var l = left
+    var r = right
+    if l == 0 { l = "" }
+    if r == 0 { r = "" }
+    let out = string_append(l, r)
+    if left != 0 { free(left) }
+    if right != 0 { free(right) }
     return out
 }
 
-internal function bool json_bu)SBJSON"
-            R"SBJSON(f_reserve(JsonStrBuf buf, int extra) {
+internal function bool json_buf_reserve(JsonStrBuf buf, int extra) {
+    if buf == 0 || extra < 0 || extra > 0x7FFFFFFFFFFFFFFE - buf.len {
+        return false
+    }
     let needed = buf.len + extra + 1
     if needed <= buf.cap {
         return true
@@ -5196,6 +5287,10 @@ internal function bool json_bu)SBJSON"
         new_cap = 64
     }
     while new_cap < needed {
+        if new_cap > 0x3FFFFFFFFFFFFFFF {
+            new_cap = needed
+            break
+        }
         new_cap = new_cap * 2
     }
     let next_data = malloc(new_cap)
@@ -5441,7 +5536,8 @@ function int json_find_key(str source, str key_name) {
                     while after < source_len and ascii_is_space(mem.read8(p + after)) {
                         after++
                     }
-                    if after < source_len and mem.read8(p + after) == 58 {
+ )SBJSON"
+            R"SBJSON(                   if after < source_len and mem.read8(p + after) == 58 {
                         return str_start
                     }
                 }
@@ -5486,8 +5582,7 @@ function str json_get_string(str source, str key_name) {
     let out = json_parse_string_raw(cursor)
     free(cursor)
     if out == 0 {
-  )SBJSON"
-            R"SBJSON(      return json_owned_empty()
+        return json_owned_empty()
     }
     return out
 }
@@ -5896,7 +5991,7 @@ function Matrix matrix_alloc_handle() {
 // rows and cols below 1 give a null handle, never a malformed matrix
 function Matrix matrix_new(int rows, int cols) {
     var handle = 0 as Matrix
-    if rows > 0 && cols > 0 {
+    if rows > 0 && cols > 0 && rows <= 0x0FFFFFFFFFFFFFFF / cols {
         let block = mem.make_zero(rows * cols * 8)
         if block != 0 {
             let made = matrix_alloc_handle()
@@ -5974,7 +6069,7 @@ function bool matrix_is_empty(Matrix m) => matrix_rows(m) <= 0 || matrix_cols(m)
 function bool matrix_is_square(Matrix m) => m != 0 && m.rows > 0 && m.rows == m.cols
 
 function bool matrix_same_shape(Matrix a, Matrix b) =>
-    a != 0 && b != 0 && a.rows == b.rows && a.cols == b.cols
+    a != 0 && b != 0 && a.data != 0 && b.data != 0 && a.rows == b.rows && a.cols == b.cols
 
 function bool matrix_in_bounds(Matrix m, int r, int c) =>
     m != 0 && r >= 0 && r < m.rows && c >= 0 && c < m.cols
@@ -6177,11 +6272,11 @@ function long matrix_min(Matrix m) {
 
 // same shape and every cell equal
 function bool matrix_equals(Matrix a, Matrix b) {
-    if !matrix_same_shape(a, b) {
+    if !matrix_sam)SBMATRIX"
+            R"SBMATRIX(e_shape(a, b) {
         return false
     }
-    let ac = a.data as *)SBMATRIX"
-            R"SBMATRIX(long
+    let ac = a.data as *long
     let bc = b.data as *long
     let count = a.rows * a.cols
     for i in range(0, count) {
@@ -7064,17 +7159,17 @@ function void process_exit(int code) {
 var rand_state: int = 0
 
 function int rand_seed(int seed) {
-    var z = seed
+    var z = seed as u64
     if z == 0 {
         z = 1
     }
-    z = (z ^ (z >> 30)) * -4658895280553007687
-    z = (z ^ (z >> 27)) * -7723592293110705685
+    z = (z ^ (z >> 30)) * (-4658895280553007687 as u64)
+    z = (z ^ (z >> 27)) * (-7723592293110705685 as u64)
     z = z ^ (z >> 31)
     if z == 0 {
         z = 1
     }
-    rand_state = z
+    rand_state = z as int
     return rand_state
 }
 
@@ -7087,15 +7182,15 @@ function int rand_next() {
         rand_seed_auto()
     }
 
-    var x = rand_state
+    var x = rand_state as u64
     x = x ^ (x >> 12)
     x = x ^ (x << 25)
     x = x ^ (x >> 27)
     if x == 0 {
         x = 1
     }
-    rand_state = x
-    let mixed = x * 0x2545F4914F6CDD1D
+    rand_state = x as int
+    let mixed = (x * (0x2545F4914F6CDD1D as u64)) as int
     return mixed & 0x7FFFFFFFFFFFFFFF
 }
 
@@ -7103,8 +7198,9 @@ function int rand_range(int low, int high) {
     if high <= low {
         return low
     }
-    let span = high - low
-    return low + (rand_next() % span)
+    let span = (high as u64) - (low as u64)
+    let rem = ((rand_next() as u64) % span) as int
+    return low + rem
 }
 
 function bool rand_bool() {
@@ -7556,7 +7652,7 @@ function void strbuf_clear(StrBuf buf) {
 // grow the backing block so it can hold at least `needed` bytes. returns false on
 // allocation failure (the builder keeps its previous contents).
 function bool strbuf_reserve(StrBuf buf, int needed) {
-    if buf == 0 {
+    if buf == 0 || needed < 0 {
         return false
     }
     if needed <= buf.cap {
@@ -7568,9 +7664,15 @@ function bool strbuf_reserve(StrBuf buf, int needed) {
     }
     while want < needed {
         let previous = want
-        want = want + (want >> 1)
+        let step = want >> 1
+        if step <= 0 || want > 0x7FFFFFFFFFFFFFFF - step {
+            want = needed
+            break
+        }
+        want = want + step
         if want <= previous {
-            want = previous + 1
+            want = needed
+            break
         }
     }
     let ra = strbuf_heap_realloc() as HeapReAllocFn
@@ -7587,8 +7689,10 @@ function bool strbuf_reserve(StrBuf buf, int needed) {
     if block == 0 {
         return false
     }
-    if buf.data != 0 && buf.len > 0 {
-        memcpy(block, buf.data, buf.len)
+    if buf.data != 0 {
+        if buf.len > 0 {
+            memcpy(block, buf.data, buf.len)
+        }
         free(buf.data)
     }
     buf.data = block
@@ -7649,7 +7753,7 @@ function bool strbuf_append_slice(StrBuf buf, str text_value, int start, int cou
     if offset >= total || n <= 0 {
         return true
     }
-    if offset + n > total {
+    if n > total - offset {
         n = total - offset
     }
     if !strbuf_reserve(buf, buf.len + n) {
@@ -7740,15 +7844,15 @@ function str strbuf_view(StrBuf buf) {
 // str. the terminator lives in the capacity (reserve guarantees room for one extra
 // byte beyond what has been appended).
 function str strbuf_terminate_view(StrBuf buf) {
-    if buf == 0 || buf.data == 0 {
+    if b)SBSTRBUF"
+            R"SBSTRBUF(uf == 0 || buf.data == 0 {
         return "" as str
     }
     if !strbuf_reserve(buf, buf.len + 1) {
         return "" as str
     }
     mem_write_i8(buf.data + buf.len, 0)
-    return bu)SBSTRBUF"
-            R"SBSTRBUF(f.data as str
+    return buf.data as str
 }
 
 // materialize the contents as a fresh heap string. empty builders yield an empty
@@ -7778,14 +7882,26 @@ import ascii
 // - text_clone/text_slice/text_prefix/text_suffix/text_trim*/text_join*/text_repeat/text_pad*/text_surround return heap strings; caller must free.
 
 function int text_len(str text) {
+    if text == 0 {
+        return 0
+    }
     return string_length(text)
 }
 
 function bool text_is_empty(str text) {
+    if text == 0 {
+        return true
+    }
     return string_length(text) == 0
 }
 
 function bool text_eq(str a, str b) {
+    if a == 0 && b == 0 {
+        return true
+    }
+    if a == 0 || b == 0 {
+        return false
+    }
     return string_equals(a, b) != 0
 }
 
@@ -7797,15 +7913,21 @@ function str text_clone(str text) {
 }
 
 function str text_slice(str text, int start, int length) {
+    if text == 0 || length <= 0 {
+        return string_substring("", 0, 0)
+    }
     return string_substring(text, start, length)
 }
 
 function str text_prefix(str text, int length) {
+    if text == 0 || length <= 0 {
+        return string_substring("", 0, 0)
+    }
     return string_substring(text, 0, length)
 }
 
 function str text_suffix(str text, int length) {
-    if length <= 0 {
+    if text == 0 || length <= 0 {
         return string_substring("", 0, 0)
     }
     let total = string_length(text)
@@ -7827,9 +7949,15 @@ function int text_char_at(str text, int index) {
 }
 
 function bool text_starts_with(str text, str prefix) {
+    if prefix == 0 {
+        return true
+    }
     let prefix_len = string_length(prefix)
     if prefix_len == 0 {
         return true
+    }
+    if text == 0 {
+        return false
     }
     let text_len_val = string_length(text)
     if prefix_len > text_len_val {
@@ -7839,9 +7967,15 @@ function bool text_starts_with(str text, str prefix) {
 }
 
 function bool text_ends_with(str text, str suffix) {
+    if suffix == 0 {
+        return true
+    }
     let suffix_len = string_length(suffix)
     if suffix_len == 0 {
         return true
+    }
+    if text == 0 {
+        return false
     }
     let text_len_val = string_length(text)
     if suffix_len > text_len_val {
@@ -7907,8 +8041,17 @@ function bool text_contains_char(str text, int ch) {
 }
 
 function int text_find(str text, str needle) {
-    let text_len_val = string_length(text)
+    if needle == 0 {
+        return 0
+    }
     let needle_len = string_length(needle)
+    if needle_len == 0 {
+        return 0
+    }
+    if text == 0 {
+        return -1
+    }
+    let text_len_val = string_length(text)
     if needle_len == 0 {
         return 0
     }
@@ -7965,6 +8108,9 @@ function bool text_is_blank(str text) {
 }
 
 function str text_trim_left(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let len = string_length(text)
     let p = text as ptr
     var start = 0
@@ -7978,6 +8124,9 @@ function str text_trim_left(str text) {
 }
 
 function str text_trim_right(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let p = text as ptr
     var stop = string_length(text)
     while stop > 0 {
@@ -7990,6 +8139,9 @@ function str text_trim_right(str text) {
 }
 
 function str text_trim(str text) {
+    if text == 0 {
+        return string_substring("", 0, 0)
+    }
     let len = string_length(text)
     let p = text as ptr
     var start = 0
@@ -8014,9 +8166,12 @@ function str text_join2(str left, str right) {
 }
 
 function str text_join3(str a, str b, str c) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
     let total = la + lb + lc
     let buf = malloc(total + 1)
     if buf == 0 {
@@ -8032,10 +8187,14 @@ function str text_join3(str a, str b, str c) {
 }
 
 function str text_join4(str a, str b, str c, str d) {
-    let la = string_length(a)
-    let lb = string_length(b)
-    let lc = string_length(c)
-    let ld = string_length(d)
+    var la = 0
+    var lb = 0
+    var lc = 0
+    var ld = 0
+    if a != 0 { la = string_length(a) }
+    if b != 0 { lb = string_length(b) }
+    if c != 0 { lc = string_length(c) }
+    if d != 0 { ld = string_length(d) }
     let total = la + lb + lc + ld
     let buf = malloc(total + 1)
     if buf == 0 {
@@ -8053,7 +8212,7 @@ function str text_join4(str a, str b, str c, str d) {
 }
 
 function str text_repeat(str text, int count) {
-    if count <= 0 {
+    if text == 0 || count <= 0 {
         return string_substring("", 0, 0)
     }
     let len = string_length(text)
@@ -8063,6 +8222,9 @@ function str text_repeat(str text, int count) {
     if count == 1 {
         return text_clone(text)
     }
+    if count > (0x7FFFFFFFFFFFFFFF - 1) / len {
+        return string_substring("", 0, 0)
+    }
 
     let total = len * count
     let buf = malloc(total + 1)
@@ -8070,9 +8232,10 @@ function str text_repeat(str text, int count) {
         return string_substring("", 0, 0)
     }
 
-    memcpy(buf, text as ptr, len)
+    memcpy()SBTEXT"
+            R"SBTEXT(buf, text as ptr, len)
     var filled = len
-    while filled * 2 <= total {
+    while filled <= total - filled {
         memcpy(buf + filled, buf, filled)
         filled *= 2
     }
@@ -8086,8 +8249,9 @@ function str text_repeat(str text, int count) {
 }
 
 function str text_pad_left(str text, int width, str fill) {
-    let len = string_length(text)
-    if len >= width {
+    var len = 0
+    if text != 0 { len = string_length(text) }
+    if len >= width || fill == 0 {
         return text_clone(text)
     }
     let fill_len = string_length(fill)
@@ -8095,6 +8259,9 @@ function str text_pad_left(str text, int width, str fill) {
         return text_clone(text)
     }
     let reps = width - len
+    if reps > (0x7FFFFFFFFFFFFFFF - 1 - len) / fill_len {
+        return text_clone(text)
+    }
     let pad_bytes = fill_len * reps
     let total = pad_bytes + len
     let buf = malloc(total + 1)
@@ -8103,7 +8270,7 @@ function str text_pad_left(str text, int width, str fill) {
     }
     memcpy(buf, fill as ptr, fill_len)
     var filled = fill_len
-    while filled * 2 <= pad_bytes {
+    while filled <= pad_bytes - filled {
         memcpy(buf + filled, buf, filled)
         filled *= 2
     }
@@ -8116,13 +8283,13 @@ function str text_pad_left(str text, int width, str fill) {
     mem.write8(buf + total, 0)
     let out = make_string(buf)
     free(buf)
-    return out)SBTEXT"
-            R"SBTEXT(
+    return out
 }
 
 function str text_pad_right(str text, int width, str fill) {
-    let len = string_length(text)
-    if len >= width {
+    var len = 0
+    if text != 0 { len = string_length(text) }
+    if len >= width || fill == 0 {
         return text_clone(text)
     }
     let fill_len = string_length(fill)
@@ -8130,6 +8297,9 @@ function str text_pad_right(str text, int width, str fill) {
         return text_clone(text)
     }
     let reps = width - len
+    if reps > (0x7FFFFFFFFFFFFFFF - 1 - len) / fill_len {
+        return text_clone(text)
+    }
     let pad_bytes = fill_len * reps
     let total = len + pad_bytes
     let buf = malloc(total + 1)
@@ -8142,7 +8312,7 @@ function str text_pad_right(str text, int width, str fill) {
     let pad_dst = buf + len
     memcpy(pad_dst, fill as ptr, fill_len)
     var filled = fill_len
-    while filled * 2 <= pad_bytes {
+    while filled <= pad_bytes - filled {
         memcpy(pad_dst + filled, pad_dst, filled)
         filled *= 2
     }
