@@ -3621,6 +3621,13 @@ private:
         };
     }
 
+    [[nodiscard]] ast::LiteralExpr make_f64_literal(double value) const {
+        return ast::LiteralExpr{
+            .value = value,
+            .type = Type::make_primitive(PrimitiveType::F64)
+        };
+    }
+
     [[nodiscard]] std::optional<ast::LiteralExpr> evaluate_constant_expr(
         const ast::Expr& expr,
         std::unordered_set<std::string>& visiting
@@ -3692,6 +3699,18 @@ private:
                     return std::nullopt;
                 }
 
+                if (auto* fval = std::get_if<double>(&operand->value)) {
+                    switch (un.op) {
+                        case ast::UnaryExpr::Op::Neg:
+                            return make_f64_literal(-*fval);
+                        case ast::UnaryExpr::Op::Not:
+                            return make_bool_literal(*fval == 0.0);
+                        default:
+                            error("unsupported unary operation on float constant");
+                            return std::nullopt;
+                    }
+                }
+
                 if (un.op == ast::UnaryExpr::Op::Not) {
                     if (auto* value = std::get_if<bool>(&operand->value)) {
                         return make_bool_literal(!*value);
@@ -3751,6 +3770,42 @@ private:
                         right = imm != 0;
                     }
                     return make_bool_literal(bin.op == ast::BinaryExpr::Op::And ? (left && right) : (left || right));
+                }
+
+                if (std::holds_alternative<double>(lhs->value) || std::holds_alternative<double>(rhs->value)) {
+                    double fl = 0.0;
+                    double fr = 0.0;
+                    auto to_double = [&](const ast::LiteralExpr& lit, double& out) -> bool {
+                        if (auto* d = std::get_if<double>(&lit.value)) { out = *d; return true; }
+                        std::int64_t iv = 0;
+                        if (try_get_i64_immediate(lit, iv)) { out = static_cast<double>(iv); return true; }
+                        return false;
+                    };
+                    if (!to_double(*lhs, fl) || !to_double(*rhs, fr)) {
+                        error("constant binary expression requires numeric operands");
+                        return std::nullopt;
+                    }
+                    using Op = ast::BinaryExpr::Op;
+                    switch (bin.op) {
+                        case Op::Add: return make_f64_literal(fl + fr);
+                        case Op::Sub: return make_f64_literal(fl - fr);
+                        case Op::Mul: return make_f64_literal(fl * fr);
+                        case Op::Div:
+                            if (fr == 0.0) {
+                                error("division by zero in constant initializer");
+                                return std::nullopt;
+                            }
+                            return make_f64_literal(fl / fr);
+                        case Op::Eq: return make_bool_literal(fl == fr);
+                        case Op::Ne: return make_bool_literal(fl != fr);
+                        case Op::Lt: return make_bool_literal(fl < fr);
+                        case Op::Le: return make_bool_literal(fl <= fr);
+                        case Op::Gt: return make_bool_literal(fl > fr);
+                        case Op::Ge: return make_bool_literal(fl >= fr);
+                        default:
+                            error("unsupported binary operation on float constant");
+                            return std::nullopt;
+                    }
                 }
 
                 std::int64_t left = 0;
@@ -6348,6 +6403,11 @@ private:
             if (auto it = constants_.find(resolve_constant_name(*qualified)); it != constants_.end()) {
                 return it->second.type.clone();
             }
+            if (auto global_name = resolve_global_alias(*qualified)) {
+                if (auto it = globals_.find(*global_name); it != globals_.end()) {
+                    return it->second.type.clone();
+                }
+            }
         }
 
         std::optional<Type> base_type;
@@ -6851,6 +6911,9 @@ private:
     }
 
     [[nodiscard]] bool reserve_symbol_stack_storage(Symbol& sym) {
+        if (std::holds_alternative<PointerType>(sym.type.kind)) {
+            return true;
+        }
         auto struct_name = get_struct_name(sym.type);
         if (!struct_name) {
             return true;
@@ -9044,7 +9107,11 @@ private:
             return std::nullopt;
         }
 
-        auto* ident = std::get_if<ast::IdentExpr>(&call->args[0]->kind);
+        const ast::Expr* arg = call->args[0].get();
+        while (auto* cast = std::get_if<ast::CastExpr>(&arg->kind)) {
+            arg = cast->expr.get();
+        }
+        auto* ident = std::get_if<ast::IdentExpr>(&arg->kind);
         if (!ident) {
             return std::nullopt;
         }
@@ -16682,7 +16749,34 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
         // handle field assignment (e.g., player.health = 100 or outer.inner.x = 42)
         if (bin.lhs->is<ast::FieldExpr>()) {
             const auto& field = bin.lhs->as<ast::FieldExpr>();
-            
+
+            if (auto qualified = get_qualified_name(field)) {
+                if (auto global_name = resolve_global_alias(*qualified)) {
+                    auto git = globals_.find(*global_name);
+                    if (git != globals_.end()) {
+                        if (!git->second.is_mut) {
+                            error(describe_rebinding_target("global", *qualified));
+                            return false;
+                        }
+                        if (!emit_coerce_rax_to_type(git->second.type, bin.rhs.get())) {
+                            return false;
+                        }
+                        if (has_global_slot_) {
+                            emit_.push(x64::Reg::RAX);
+                            if (!emit_load_global_base_ptr(x64::Reg::RAX)) return false;
+                            x64::Reg val_reg = pick_scratch_reg({x64::Reg::RAX}).value_or(x64::Reg::R11);
+                            emit_.pop(val_reg);
+                            std::int32_t global_offset = 0;
+                            if (!checked_global_offset(*global_name, git->second.offset, global_offset)) return false;
+                            emit_.mov_store(x64::Reg::RAX, global_offset, val_reg);
+                            return true;
+                        }
+                        error("global variable storage is unavailable");
+                        return false;
+                    }
+                }
+            }
+
             // rax has the value to store, save it
             emit_.push(x64::Reg::RAX);
             
@@ -18042,6 +18136,21 @@ emit_.vmovdqu32_zmm_load(*zmm, x64::Reg::R10);
                     }
                 } else if (un.operand->is<ast::FieldExpr>()) {
                     const auto& field = un.operand->as<ast::FieldExpr>();
+                    if (auto qualified = get_qualified_name(field)) {
+                        if (auto global_name = resolve_global_alias(*qualified)) {
+                            if (auto git = globals_.find(*global_name); git != globals_.end()) {
+                                if (!has_global_slot_) {
+                                    error("global variable storage is unavailable");
+                                    return false;
+                                }
+                                std::int32_t goff = 0;
+                                if (!checked_global_offset(*global_name, git->second.offset, goff)) return false;
+                                if (!emit_load_global_base_ptr(x64::Reg::RAX)) return false;
+                                if (goff != 0) emit_.add_smart(x64::Reg::RAX, goff);
+                                break;
+                            }
+                        }
+                    }
                     auto base_t = infer_expr_type(*field.base);
                     auto sn = base_t ? get_struct_name(*base_t) : std::nullopt;
                     if (!sn) {
