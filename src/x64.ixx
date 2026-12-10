@@ -253,6 +253,19 @@ public:
     }
 
     void mov_load(Reg dst, Reg base, std::int32_t offset = 0) {
+        if (base == Reg::RBP && last_rbp_store_ &&
+            last_rbp_store_->end_pos == buf_.pos() &&
+            last_rbp_store_->offset == offset &&
+            !jump_targets_.contains(buf_.pos())) {
+            Reg src = last_rbp_store_->src;
+            if (dst == src) {
+                peephole_eliminated_++;
+                return;
+            }
+            mov(dst, src);
+            peephole_eliminated_++;
+            return;
+        }
         buf_.emit8(rex(true, dst, base));
         buf_.emit8(0x8B);
         emit_mem_operand(dst, base, offset);
@@ -262,6 +275,11 @@ public:
         buf_.emit8(rex(true, src, base));
         buf_.emit8(0x89);
         emit_mem_operand(src, base, offset);
+        if (base == Reg::RBP) {
+            last_rbp_store_ = LastRbpStore{buf_.pos(), offset, src};
+        } else {
+            last_rbp_store_.reset();
+        }
     }
 
     void lea(Reg dst, Reg base, std::int32_t offset) {
@@ -873,13 +891,19 @@ public:
 
     // record that control flow can land on `offset`. the peephole pass must never
     // delete or rewrite an instruction reachable by a branch, so it consults this.
-    void note_jump_target(std::size_t offset) { jump_targets_.insert(offset); }
+    void note_jump_target(std::size_t offset) {
+        jump_targets_.insert(offset);
+        if (last_rbp_store_ && last_rbp_store_->end_pos == offset) {
+            last_rbp_store_.reset();
+        }
+    }
     [[nodiscard]] const std::unordered_set<std::size_t>& jump_targets() const {
         return jump_targets_;
     }
     void clear_jump_targets() {
         jump_targets_.clear();
         mov_r64_sites_.clear();
+        last_rbp_store_.reset();
     }
     [[nodiscard]] const std::vector<std::size_t>& mov_r64_sites() const {
         return mov_r64_sites_;
@@ -2656,6 +2680,12 @@ buf_.emit8(0x6F);
 
 private:
     CodeBuffer buf_;
+    struct LastRbpStore {
+        std::size_t end_pos = 0;
+        std::int32_t offset = 0;
+        Reg src = Reg::RAX;
+    };
+    std::optional<LastRbpStore> last_rbp_store_;
     int peephole_eliminated_ = 0;
     // byte offsets that a branch can jump to; the peephole never rewrites these
     std::unordered_set<std::size_t> jump_targets_;
